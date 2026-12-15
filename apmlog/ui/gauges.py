@@ -440,11 +440,15 @@ class GaugePanel(QtWidgets.QWidget):
 
     def set_battery(self, volt: Optional[float] = None,
                     curr: Optional[float] = None) -> None:
-        """电池电压与电流（来自 BATT.Volt / BATT.Curr）。
+        """电池电压、电流与功率（来自 BATT.Volt / BATT.Curr）。
 
         只显示**原始测量量**，不推断百分比、也不下“电量偏低”的结论：
         ArduPilot 的 RemPct 在没有可靠容量/电流计时本身就是按电压推出来的，
         再拿它去标区域等于把一个估计值当事实。任一项缺就只显示另一项。
+
+        功率 = 同一采样点的 U × I（用户 2026-11-16）：电压、电流取的是同一行数据，
+        不跨采样点凑。缺一项、或读到 0（未上电/未解锁时的占位值）就**不显示**功率，
+        而不是拿 0 相乘显示成“功率 0.0 W”冒充真实读数。
         """
         parts: list[str] = []
         v = float(volt) if volt is not None else float("nan")
@@ -453,6 +457,10 @@ class GaugePanel(QtWidgets.QWidget):
             parts.append(f"电压 {v:.2f} V")
         if math.isfinite(a):
             parts.append(f"电流 {a:.1f} A")
+        if math.isfinite(v) and math.isfinite(a) and v > 0.0 and a > 0.0:
+            p = v * a
+            if math.isfinite(p):
+                parts.append(f"功率 {p:.1f} W")
         self.lbl_elec.setText("　".join(parts))
         self.lbl_elec.setVisible(bool(parts) and not self._collapsed)
         self.adjustSize()
@@ -511,9 +519,19 @@ class GaugePanel(QtWidgets.QWidget):
     def sizeHint(self) -> QtCore.QSize:                        # noqa: N802
         if self._collapsed:
             return QtCore.QSize(40, 34)
-        extra = 19 if self.lbl_elec.isVisible() else 0              # 电压/电流那一行 + 底部内边距
-        return QtCore.QSize(self.compass.width() + self.attitude.width()
-                            + self.altitude.width() + 52,
+        extra = 19 if self.lbl_elec.isVisible() else 0              # 电压/电流/功率那一行 + 底部内边距
+        # 宽度取“三个表盘 + 按钮”和读数行两者的大者：加了功率以后电量行会追上甚至超过表盘宽，
+        # 不撑开就会被 QLabel 直接裁掉半截。用字体的实际度量，不靠 sizeHint（重复 setText 后会偏）。
+        w_dials = (self.compass.width() + self.attitude.width()
+                   + self.altitude.width() + 52)
+        w_text = 0
+        for lab in (self.lbl, self.lbl_elec):
+            if not lab.text():
+                continue
+            fm = QtGui.QFontMetrics(lab.font(), lab)
+            w_text = max(w_text, fm.horizontalAdvance(lab.text())
+                         + lab.contentsMargins().left() + lab.contentsMargins().right() + 4)
+        return QtCore.QSize(max(w_dials, w_text),
                             max(self.compass.height(), 40) + 30 + extra)
 
 

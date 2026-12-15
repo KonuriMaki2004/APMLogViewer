@@ -792,7 +792,62 @@ class TestBatteryReadout(unittest.TestCase):
         g.set_battery(55.16, 28.7)
         pump(self.app, 4)
         self.assertTrue(g.lbl_elec.isVisible())
-        self.assertEqual(g.lbl_elec.text(), "电压 55.16 V　电流 28.7 A")
+        self.assertEqual(g.lbl_elec.text(),
+                         "电压 55.16 V　电流 28.7 A　功率 1583.1 W")
+
+    def test_power_is_voltage_times_current(self) -> None:
+        """功率 = 同一采样点的 U × I，接在电流后面，量级与单位跟相邻读数一个写法。"""
+        g = self._panel()
+        g.set_battery(53.09, 45.8)
+        pump(self.app, 2)
+        self.assertEqual(g.lbl_elec.text(),
+                         "电压 53.09 V　电流 45.8 A　功率 2431.5 W")
+        self.assertAlmostEqual(53.09 * 45.8, 2431.522, places=6)
+
+    def test_power_missing_when_current_missing(self) -> None:
+        g = self._panel()
+        g.set_battery(53.09, None)
+        self.assertNotIn("功率", g.lbl_elec.text())
+        self.assertIn("电压 53.09 V", g.lbl_elec.text())
+
+    def test_power_missing_when_voltage_missing(self) -> None:
+        g = self._panel()
+        g.set_battery(None, 45.8)
+        self.assertNotIn("功率", g.lbl_elec.text())
+        self.assertIn("电流 45.8 A", g.lbl_elec.text())
+
+    def test_zero_current_does_not_show_zero_power(self) -> None:
+        """未解锁时电流常常是 0：不能拿它乘出“功率 0.0 W”冒充读数。"""
+        g = self._panel()
+        g.set_battery(53.09, 0.0)
+        self.assertNotIn("功率", g.lbl_elec.text())
+        self.assertIn("电流 0.0 A", g.lbl_elec.text(), "电流本身还是照常显示")
+
+    def test_zero_voltage_does_not_show_zero_power(self) -> None:
+        g = self._panel()
+        g.set_battery(0.0, 45.8)
+        self.assertNotIn("功率", g.lbl_elec.text())
+        self.assertIn("电压 0.00 V", g.lbl_elec.text())
+
+    def test_power_recovers_after_zero_sample(self) -> None:
+        g = self._panel()
+        g.set_battery(53.09, 0.0)
+        self.assertNotIn("功率", g.lbl_elec.text())
+        g.set_battery(53.09, 45.8)
+        self.assertIn("功率 2431.5 W", g.lbl_elec.text())
+
+    def test_panel_width_fits_the_wider_row(self) -> None:
+        """加了功率后电量行比表盘宽，面板必须跟着撑开，否则文字被裁。"""
+        g = self._panel()
+        g.set_battery(53.09, 45.8)
+        pump(self.app, 2)
+        need = (QtGui.QFontMetrics(g.lbl_elec.font(), g.lbl_elec)
+                .horizontalAdvance(g.lbl_elec.text())
+                + g.lbl_elec.contentsMargins().left()
+                + g.lbl_elec.contentsMargins().right())
+        self.assertGreater(need, 0)
+        self.assertGreaterEqual(g.sizeHint().width(), need,
+                                "面板宽度 < 电量行宽度，功率会被裁掉")
 
     def test_voltage_only_when_current_missing(self) -> None:
         g = self._panel()

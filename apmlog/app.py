@@ -74,6 +74,73 @@ def _event_lines(items: Sequence[dict[str, Any]]) -> list[str]:
     return out
 
 
+def radar_profile_from_store(store) -> tuple[np.ndarray, np.ndarray, str]:
+    """从 RFND / TERR 反推真实地面剖面（相对起飞点，米）。
+
+    做成模块级纯函数（不碰 UI），便于单测：
+    * ``RFND.Dist*`` 是 AGL 定高距离 → ``ground = u - dist``；
+    * ``TERR.Height`` / ``TERR.Dist`` 同样是 AGL → ``ground = u - height``；
+    * ``TERR.Alt`` / ``TERR.TerrAlt`` 是地形绝对高程（MSL）→ 减 Home 海拔。
+    无报文返回空数组；读数异常（负距离/超量程）逐点丢弃，不猜。
+    """
+    empty = np.empty(0, dtype=np.float64)
+    if store is None:
+        return empty, empty, ""
+    tr = store.track()
+
+    def _ser(key: str):
+        try:
+            return store.series(key, max_points=6000)
+        except Exception:                            # noqa: BLE001 缺报文是常态
+            log.debug("读 %s 失败", key, exc_info=True)
+            return None
+
+    def _u_at(t) -> np.ndarray:
+        tt = np.asarray(t, dtype=np.float64)
+        if tr is None or getattr(tr, "t", None) is None or tr.t.size < 2:
+            return np.full(tt.shape, np.nan)
+        base = np.asarray(tr.u, dtype=np.float64)
+        if not np.isfinite(base).any():
+            base = np.asarray(tr.alt, dtype=np.float64)
+        base = np.nan_to_num(base, nan=0.0)
+        return np.interp(tt, np.asarray(tr.t, dtype=np.float64), base)
+
+    # 1) RFND：AGL 定高雷达（激光/毫米波）
+    for key in ("RFND.Dist", "RFND.Dist1", "RFND.Dist2", "RFND.Dist3"):
+        s = _ser(key)
+        if s is None or not s.t.size or not np.isfinite(s.v).any():
+            continue
+        dist = np.asarray(s.v, dtype=np.float64)
+        ground = _u_at(s.t) - dist
+        ok = np.isfinite(ground) & np.isfinite(s.t) & (dist >= 0.0) & (dist < 1000.0)
+        if bool(ok.any()):
+            return (np.asarray(s.t[ok], dtype=np.float64),
+                    np.asarray(ground[ok], dtype=np.float64), str(key))
+
+    # 2) TERR：地形数据库 / AGL 高度
+    home_alt = float("nan")
+    if tr is not None and getattr(tr, "home", None) and len(tr.home) >= 3:
+        try:
+            home_alt = float(tr.home[2])
+        except (TypeError, ValueError):
+            home_alt = float("nan")
+    for key in ("TERR.Alt", "TERR.TerrAlt", "TERR.Height", "TERR.Dist"):
+        s = _ser(key)
+        if s is None or not s.t.size or not np.isfinite(s.v).any():
+            continue
+        v = np.asarray(s.v, dtype=np.float64)
+        if key.endswith("Alt"):
+            ref = home_alt if math.isfinite(home_alt) else float(np.nanmin(v))
+            ground = v - ref
+        else:
+            ground = _u_at(s.t) - v
+        ok = np.isfinite(ground) & np.isfinite(s.t)
+        if bool(ok.any()):
+            return (np.asarray(s.t[ok], dtype=np.float64),
+                    np.asarray(ground[ok], dtype=np.float64), str(key))
+    return empty, empty, ""
+
+
 # --------------------------------------------------------------------------- #
 # 加载线程
 # --------------------------------------------------------------------------- #
@@ -609,8 +676,15 @@ class PlayBar(QtWidgets.QWidget):
         mark = "▶" if playing else "⏸"
         span = t_end - t_start
         frac = ((t - t_start) / span) if span > 1e-9 else (1.0 if t >= t_end else 0.0)
-        # 百分比按当前可见区间算：日志往往不从 0s 开始，用 t/t_end 会一上来就“13%”
-        self.lbl_time.setText(f"{mark} t={t:.2f}s / {t_end:.1f}s　{max(0.0, min(1.0, frac)) * 100:.0f}%")
+        pct = max(0.0, min(1.0, frac)) * 100.0
+        # 百分比按当前可见区间算：日志往往不从 0s 开始，显式标出区间起点避免“107/1022=1%”的误解
+        if math.isfinite(t_start) and t_start > 0.5:
+            txt = f"{mark} 播放 t={t:.2f}s（{t_start:.1f}–{t_end:.1f}s）　{pct:.0f}%"
+        else:
+            txt = f"{mark} 播放 t={t:.2f}s / {t_end:.1f}s　{pct:.0f}%"
+        self.lbl_time.setText(txt)
+        self.lbl_time.setToolTip(
+            f"当前播放时刻 {t:.2f}s；进度按区间 [{t_start:.1f}s, {t_end:.1f}s] 计算（{pct:.1f}%）")
 
     def set_available(self, ok: bool) -> None:
         self.btn_play.setEnabled(bool(ok))
@@ -722,6 +796,7 @@ class MainWindow(QtWidgets.QMainWindow):
     # ---------------- 构建 ----------------
     def _build_widgets(self) -> None:
         self.map = TrackMapWidget(cache_dir=None)
+        self.map.viewModeChanged.connect(self._on_map_view_mode)
         s = get_settings()
         self.plot = SeriesPlot(theme=str(s.get("theme")))
         # 三个旋钮从设置里拉，建完立刻拉，后面控件的初值就是它们
@@ -1030,6 +1105,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.param_table.set_params(store.params())
         self._refilter_params()
         self._apply()
+        try:
+            # 3D 的默认机型只能按“当前日志的全量参数”识别，所以必须在载入后喂一次；
+            # 默认视图也放在这里（不能放 _apply：切预设/清视图记忆时会覆盖用户手选）
+            self.map.set_params(store.params())
+            self.map.apply_default_view()
+        except Exception:                            # noqa: BLE001 3D 初始化不能拖垮加载
+            log.debug("3D 地图初始化失败", exc_info=True)
         self.play_bar.set_available(True)
         self._refresh_channel_tree_plugins()
         t0, t1 = self.timeline.span()
@@ -1038,6 +1120,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.play_bar.btn_all_tracks.setChecked(True)
         self.map.set_track_follow(False)
         self._feed_altitude()          # 先喂高度，再喂姿态：后者会把游标推到开头并统一刷新
+        self._feed_radar()
+        self._feed_map_aux()
         self._feed_battery()
         self._feed_attitude()
         crit = sum(1 for a in self._alerts if a.severity == "critical")
@@ -1105,6 +1189,103 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.map.set_altitude(ser.t, ser.v, src)
                     return
         self.map.set_altitude([], [])
+
+    def _feed_radar(self) -> None:
+        """从 RFND / TERR 反推真实地面剖面（相对起飞点，米）。
+
+        约定：
+        * ``RFND.Dist*`` 是 AGL 定高距离 → ``ground = u - dist``；
+        * ``TERR.Height`` / ``TERR.Dist`` 同样是 AGL → ``ground = u - height``；
+        * ``TERR.Alt`` / ``TERR.TerrAlt`` 是地形绝对高程（MSL）→ 减 Home 海拔。
+        没有这些报文时清空，3D 里自动隐藏（不报错、不留占位）。
+        """
+        if self.store is None:
+            self.map.set_radar_profile([], [], "")
+            return
+        t, ground, label = radar_profile_from_store(self.store)
+        self.map.set_radar_profile(t, ground, label)
+
+    def _feed_map_aux(self) -> None:
+        """喂 3D 着色/航点：飞行模式、VIBE 合成、电池电压、CMD 规划航线。"""
+        if self.store is None:
+            self.map.set_modes([])
+            self.map.set_aux_series(vibe_t=[], vibe_v=[], volt_t=[], volt_v=[])
+            self.map.set_waypoints([])
+            return
+
+        def _ser(key: str):
+            try:
+                return self.store.series(key, max_points=6000)
+            except Exception:                        # noqa: BLE001
+                return None
+
+        try:
+            self.map.set_modes(self.store.modes())
+        except Exception:                            # noqa: BLE001
+            log.debug("飞行模式序列读取失败", exc_info=True)
+            self.map.set_modes([])
+
+        # VIBE：优先 X/Y/Z 合成峰值；没有就清空（3D 会退回按轨迹色）
+        try:
+            axes = [_ser(k) for k in ("VIBE.VibeX", "VIBE.VibeY", "VIBE.VibeZ")]
+            axes = [a for a in axes if a is not None and a.t.size]
+            if axes:
+                t0 = axes[0].t
+                vals = np.zeros(t0.size, dtype=float)
+                for a in axes:
+                    v = np.interp(t0, a.t, np.nan_to_num(a.v, nan=0.0))
+                    vals = np.maximum(vals, np.abs(v))
+                self.map.set_aux_series(vibe_t=t0, vibe_v=vals)
+            else:
+                self.map.set_aux_series(vibe_t=[], vibe_v=[])
+        except Exception:                            # noqa: BLE001
+            log.debug("VIBE 序列读取失败", exc_info=True)
+
+        try:
+            bat = _ser("BAT.Volt") or _ser("BATT.Volt")
+            if bat is not None and bat.t.size:
+                self.map.set_aux_series(volt_t=bat.t, volt_v=bat.v)
+            else:
+                self.map.set_aux_series(volt_t=[], volt_v=[])
+        except Exception:                            # noqa: BLE001
+            log.debug("电池电压序列读取失败", exc_info=True)
+
+        # CMD 规划航线：只取有经纬度的航点（Cmd=16 NAV_WAYPOINT / 22 NAV_TAKEOFF）
+        try:
+            la, lo = _ser("CMD.Lat"), _ser("CMD.Lng")
+            cmd = _ser("CMD.Cmd")
+            alt = _ser("CMD.Alt")
+            wps: list[dict[str, Any]] = []
+            if la is not None and lo is not None and la.t.size and lo.t.size:
+                n = min(la.t.size, lo.t.size)
+                lat = np.asarray(la.v[:n], dtype=float)
+                lon = np.asarray(lo.v[:n], dtype=float)
+                codes = (np.interp(la.t[:n], cmd.t, cmd.v) if cmd is not None and cmd.t.size
+                         else np.full(n, 16.0))
+                alts = (np.interp(la.t[:n], alt.t, alt.v) if alt is not None and alt.t.size
+                        else np.full(n, np.nan))
+                tr = self.store.track()
+                home_alt = float("nan")
+                if tr is not None and getattr(tr, "home", None) and len(tr.home) >= 3:
+                    try:
+                        home_alt = float(tr.home[2])
+                    except (TypeError, ValueError):
+                        home_alt = float("nan")
+                for i in range(n):
+                    if not (math.isfinite(lat[i]) and math.isfinite(lon[i])):
+                        continue
+                    if int(round(codes[i])) not in (16, 22):
+                        continue
+                    z = alts[i]
+                    if math.isfinite(home_alt) and math.isfinite(z):
+                        z = z - home_alt
+                    wps.append({"seq": len(wps) + 1, "lat": float(lat[i]),
+                                "lon": float(lon[i]),
+                                "alt": float(z) if math.isfinite(z) else None})
+            self.map.set_waypoints(wps)
+        except Exception:                            # noqa: BLE001
+            log.debug("CMD 航点读取失败", exc_info=True)
+            self.map.set_waypoints([])
 
     def _feed_battery(self) -> None:
         """把电池电压/电流喂给左下角仪表。
@@ -1623,6 +1804,9 @@ class MainWindow(QtWidgets.QMainWindow):
         elif key == "play_follow":
             if self.play_bar.chk_follow.isChecked() != bool(value):
                 self.play_bar.chk_follow.setChecked(bool(value))
+        elif str(key).startswith("map3d_"):
+            # 设置页 / 3D 工具栏都改了就会到这里；3D 没建就只记着，切过去时生效
+            self.map.apply_3d_settings({str(key): value})
         elif key == "tip_font_pt":
             apply_tip_font(QtWidgets.QApplication.instance(), float(value))
         elif key in ("vibe_warn", "vibe_crit", "cell_count", "cell_warn",
@@ -1874,6 +2058,11 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:                                # noqa: BLE001 主题色失败不能弄挂主窗
             log.debug("推送模式配色失败", exc_info=True)
 
+    def _on_map_view_mode(self, mode: str) -> None:
+        """地图 2D/3D 切换（含 OpenGL 不可用时的自动回退）状态栏提示。"""
+        self.set_status("地图：3D 局部 ENU 视图（姿态 / 高度分层）" if str(mode) == "3d"
+                        else "地图：2D 平面视图", temporary=True)
+
     def _track_mode_changed(self, full: bool) -> None:
         """「全部轨迹显示」按下=完整轨迹；弹起=跟随时间线（只画到游标处）。"""
         try:
@@ -1987,12 +2176,20 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self._win = (t0, t1)
         self._apply(keep_window=True)
+        try:
+            self.map.set_selection(float(t0), float(t1))
+        except Exception:                            # noqa: BLE001
+            log.debug("3D 选区同步失败", exc_info=True)
         self.set_status(f"已收敛到区间 {t0:.1f}s – {t1:.1f}s（点“复位视图”回到全程）")
         self._emit_plugin("selection_changed", {"t0": float(t0), "t1": float(t1),
                                                 "whole_log": False})
 
     def _reset_window(self) -> None:
         self._win = None
+        try:
+            self.map.set_selection(float("nan"), float("nan"))
+        except Exception:                            # noqa: BLE001
+            log.debug("3D 选区清除失败", exc_info=True)
         self._apply()
         # 回到全段也要告知插件（否则它们以为还在刚才的选区里）
         t0 = t1 = float("nan")

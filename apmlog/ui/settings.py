@@ -30,6 +30,14 @@ from apmlog.ui import modecolors as _mc        # 时间线模式色带配色（�
 from apmlog.ui import modecolors as _modecolors
 from apmlog.ui import theme                    # 界面主题（theme 只在函数里反向引用 settings）
 
+try:                                            # 机型清单的唯一真源（settings 只做合法性校验）
+    from apmlog.ui.model3d import MODEL_CHOICES as _MAP3D_CHOICES_LIST
+    from apmlog.ui.model3d import MODEL_ORDER as _MAP3D_MODEL_IDS
+except Exception:                               # pragma: no cover - 极端裁剪环境兜底
+    _MAP3D_MODEL_IDS = ("quad_x", "quad_h", "quad_plus", "hexa_x", "octa_x",
+                        "plane", "vtol", "arrow")
+    _MAP3D_CHOICES_LIST = tuple((m, m) for m in _MAP3D_MODEL_IDS)
+
 log = logging.getLogger(__name__)
 
 #: ``QToolTip.showText`` 的 msec 没有“无限”取值，1 小时等价“直到移开鼠标”
@@ -80,6 +88,30 @@ DEFAULTS: dict[str, Any] = {
     "cache_custom_mb": 1024,    # 自定义：占用超过 N MB 就删到阀值以下（0 = 不限）
     "cache_clean_last_ts": 0.0,  # 上次自动清理时间（Unix 秒，0 = 从未）
     "cache_clean_last_freed": 0,  # 上次释放字节数（只用于界面显示）
+    # ---- 3D 地图（轨迹地图页）：全部新前缀 map3d_*，不碰已退役的 gauge_3d ----
+    "map3d_default_view": "2d",      # 打开日志时：2d / 3d / last（记住上次）
+    "map3d_last_view": "2d",         # “记住上次”实际用的值
+    "map3d_model": "auto",           # auto 或 model3d.MODELS 的 id
+    "map3d_model_scale": 1.0,        # 机体模型缩放倍率
+    "map3d_color": "track",          # track / alt / speed
+    "map3d_camera": "orbit",         # orbit / follow / chase
+    "map3d_drop_lines": True,        # 高度垂线（Drop lines）
+    "map3d_body_axes": True,         # 机体三轴
+    "map3d_speed_vector": False,     # 速度矢量
+    "map3d_rfnd_profile": True,      # RFND 雷达真实地面剖面（阶段 2）
+    "map3d_terrain": False,          # DEM 真实地形（阶段 2）
+    "map3d_terrain_anchor": True,    # 起飞点贴地锚定（阶段 2）
+    "map3d_terrain_exag": 1.0,       # 地形夸张倍率（阶段 2）
+    "map3d_z_offset": 0.0,           # Z 偏移微调，米（阶段 2）
+    "map3d_dem_url": ("https://s3.amazonaws.com/elevation-tiles-prod/"
+                      "terrarium/{z}/{x}/{y}.png"),
+    # P1/P2 新增：尺寸模式 / 垂线间距 / 帘幕 / 彗尾 / 航点
+    "map3d_model_size_mode": "fixed_px",
+    "map3d_drop_spacing_m": 8.0,
+    "map3d_curtain": False,
+    "map3d_trail_mode": False,
+    "map3d_trail_sec": 15.0,
+    "map3d_show_waypoints": True,
 }
 
 #: 取值范围，越界一律夹住而不是报错
@@ -104,6 +136,11 @@ RANGES: dict[str, tuple[float, float]] = {
     "cache_custom_mb": (0, 1024 * 1024),
     "cache_clean_last_ts": (0.0, 1e11),
     "cache_clean_last_freed": (0, 1 << 44),
+    "map3d_model_scale": (0.2, 5.0),
+    "map3d_terrain_exag": (1.0, 5.0),
+    "map3d_z_offset": (-50.0, 50.0),
+    "map3d_drop_spacing_m": (2.0, 50.0),
+    "map3d_trail_sec": (2.0, 120.0),
 }
 
 #: 已经做掉的功能留下的旧键。未知键本来会被 `_raw_extras` 原样存回去（为了前向
@@ -135,6 +172,28 @@ def _clean(key: str, value: Any) -> Any:
         return str(dflt)
     if key in theme.CUSTOM_KEYS:
         return theme.normalize_hex(value, str(dflt))
+    if key == "map3d_default_view":
+        s = str(value or "")
+        return s if s in ("2d", "3d", "last") else str(dflt)
+    if key == "map3d_last_view":
+        s = str(value or "")
+        return s if s in ("2d", "3d") else str(dflt)
+    if key == "map3d_model":
+        s = str(value or "auto")
+        return s if s == "auto" or s in _MAP3D_MODEL_IDS else str(dflt)
+    if key == "map3d_color":
+        s = str(value or "")
+        return s if s in ("track", "alt", "speed", "mode", "climb", "vibe",
+                          "batt") else str(dflt)
+    if key == "map3d_model_size_mode":
+        s = str(value or "")
+        return s if s in ("fixed_px", "boost", "real") else str(dflt)
+    if key == "map3d_camera":
+        s = str(value or "")
+        return s if s in ("orbit", "follow", "chase") else str(dflt)
+    if key == "map3d_dem_url":
+        s = str(value or "").strip()
+        return (s[:500] if s else str(dflt))
     try:
         if isinstance(dflt, bool):
             return bool(value)
@@ -481,8 +540,8 @@ def open_in_explorer(path: Path) -> bool:
 # 设置对话框
 # --------------------------------------------------------------------------- #
 
-_MIN_W = 1200          # 设置页观感最小宽（1920 屏上左右两列各约 590）
-_MIN_H = 820           # 设置页观感最小高
+_MIN_W = 1040          # 设置页观感最小宽（常规页左右两列各约 500）
+_MIN_H = 680           # 设置页观感最小高（不强行撑破 1080p/小屏可用区）
 
 
 class SettingsDialog(QtWidgets.QDialog):
@@ -563,6 +622,14 @@ class SettingsDialog(QtWidgets.QDialog):
             w.setValue(float(value))
         elif isinstance(w, QtWidgets.QComboBox) and w.currentData() != str(value):
             w.setCurrentIndex(max(0, w.findData(str(value))))
+        elif isinstance(w, QtWidgets.QCheckBox) and w.isChecked() != bool(value):
+            w.blockSignals(True)
+            w.setChecked(bool(value))
+            w.blockSignals(False)
+        elif isinstance(w, QtWidgets.QLineEdit) and w.text() != str(value):
+            w.blockSignals(True)
+            w.setText(str(value))
+            w.blockSignals(False)
 
     # -- 界面主题
     def _build_ui_theme(self, root: QtWidgets.QVBoxLayout) -> None:
@@ -695,32 +762,56 @@ class SettingsDialog(QtWidgets.QDialog):
         except Exception:                        # noqa: BLE001
             pass
         avail = scr.availableGeometry() if scr is not None else QtCore.QRect(0, 0, 1600, 1000)
-        # 下限是"整页放大"的观感下限（真机字体下 doc 内容 997×768，正好卡在这个下限附近）；
-        # 上限是屏幕可用区，两者取中间，屏幕更小时才让步。
-        w = max(_MIN_W, min(hint.width() + 10, int(avail.width() * 0.96)))
-        h = max(_MIN_H, min(hint.height() + 10, int(avail.height() * 0.94)))
+        # 预留系统标题栏与窗口边框余量，避免对话框底边被挤到桌面/任务栏外面。
+        max_w = max(480, avail.width() - 32)
+        max_h = max(420, avail.height() - 64)
+        w = max(_MIN_W, min(hint.width() + 10, max_w))
+        h = max(min(_MIN_H, max_h), min(hint.height() + 10, max_h))
         # 最小尺寸 = 内容尺寸：窗口不许被缩到看不全（没有滚动条兜底）。
         # 只有屏幕本身就比内容小时才让步到屏幕大小，否则窗口都拖不动。
         self.setMinimumSize(min(hint.width(), avail.width()),
                            min(hint.height(), avail.height()))
         self.resize(w, h)
         self._content_size = (int(hint.width()), int(hint.height()))
+        # 把对话框居中并夹在可用屏幕内，防止从主窗偏下位置弹出时挤出桌面
+        frame = self.frameGeometry()
+        fw = max(w, frame.width())
+        fh = max(h, frame.height())
+        parent = self.parentWidget()
+        if parent is not None and parent.isVisible():
+            center = parent.frameGeometry().center()
+        else:
+            center = avail.center()
+        x = max(avail.left() + 8, min(center.x() - fw // 2, avail.right() - fw - 8))
+        y = max(avail.top() + 8, min(center.y() - fh // 2, avail.bottom() - fh - 8))
+        self.move(int(x), int(y))
 
     def _build(self) -> None:
         root = QtWidgets.QVBoxLayout(self)
         # 不放滚动区（用户 2026-10-24：设置页不许出现滑动条，所有内容要在页内完整显示）：
-        # 内容直接进根布局，窗口尺寸按内容 sizeHint 定（见 _size_to_content）。
-        body = QtWidgets.QWidget(self)
-        cols = QtWidgets.QHBoxLayout(body)
-        cols.setContentsMargins(0, 0, 0, 0)
+        # 使用分页 QTabWidget 把「常规与告警」和「3D 地图」分开，保证每页一屏完整放下且不溢出桌面。
+        tabs = QtWidgets.QTabWidget(self)
+        self._tabs = tabs
+        root.addWidget(tabs, 1)
+
+        page_main = QtWidgets.QWidget(tabs)
+        cols = QtWidgets.QHBoxLayout(page_main)
+        cols.setContentsMargins(10, 10, 10, 10)
         cols.setSpacing(18)
         left = QtWidgets.QVBoxLayout()
         right = QtWidgets.QVBoxLayout()
         cols.addLayout(left, 1)
         cols.addLayout(right, 1)
         self._col_left, self._col_right = left, right
-        root.addWidget(body, 1)
-        self._body = body
+        self._body = page_main
+        tabs.addTab(page_main, "常规与告警")
+
+        page_3d = QtWidgets.QWidget(tabs)
+        lay_3d = QtWidgets.QVBoxLayout(page_3d)
+        lay_3d.setContentsMargins(10, 10, 10, 10)
+        lay_3d.setSpacing(12)
+        tabs.addTab(page_3d, "地图与 3D")
+
         self._build_ui_theme(left)
 
 
@@ -842,10 +933,229 @@ class SettingsDialog(QtWidgets.QDialog):
         form_batt.addRow("", note_b)
         self._refresh_cells_label()
 
-        form_map = self._group(right, "地图与仪表")
+        # ---- 3D 地图（独立分页，避免把常规页撑出桌面）
+        form_3d = self._group(lay_3d, "视图、机身模型与显示")
+        row_v = QtWidgets.QHBoxLayout()
+        self.cb_map3d_view = QtWidgets.QComboBox()
+        for val, txt in (("2d", "默认 2D"), ("3d", "默认 3D"), ("last", "记住上次")):
+            self.cb_map3d_view.addItem(txt, val)
+        self.cb_map3d_view.setCurrentIndex(max(
+            0, self.cb_map3d_view.findData(str(self.s.get("map3d_default_view")))))
+        self.cb_map3d_view.setToolTip("打开日志时先显示哪个视图。\n"
+                                     "“记住上次”跟随你最后一次手动切换。")
+        self.cb_map3d_view.currentIndexChanged.connect(
+            lambda _i: self.s.set("map3d_default_view", self.cb_map3d_view.currentData()))
+        self._widgets["map3d_default_view"] = self.cb_map3d_view
+        row_v.addWidget(self.cb_map3d_view)
+        row_v.addSpacing(10)
+        row_v.addWidget(QtWidgets.QLabel("机型"))
+        self.cb_map3d_model = QtWidgets.QComboBox()
+        self.cb_map3d_model.addItem("自动（按日志参数）", "auto")
+        for mid, label in _MAP3D_CHOICES_LIST:
+            self.cb_map3d_model.addItem(label, mid)
+        self.cb_map3d_model.setCurrentIndex(max(
+            0, self.cb_map3d_model.findData(str(self.s.get("map3d_model")))))
+        self.cb_map3d_model.setToolTip(
+            "自动：按 FRAME_CLASS / FRAME_TYPE / Q_ENABLE / 固定翼特征参数识别\n"
+            "手动：强制指定内置 3D 机型（不改日志数据）")
+        self.cb_map3d_model.currentIndexChanged.connect(
+            lambda _i: self.s.set("map3d_model", self.cb_map3d_model.currentData()))
+        self._widgets["map3d_model"] = self.cb_map3d_model
+        row_v.addWidget(self.cb_map3d_model, 1)
+        form_3d.addRow("默认视图", self._wrap(row_v))
+
+        row_c = QtWidgets.QHBoxLayout()
+        self.sp_map3d_scale = QtWidgets.QDoubleSpinBox()
+        self.sp_map3d_scale.setRange(0.2, 5.0)
+        self.sp_map3d_scale.setDecimals(1)
+        self.sp_map3d_scale.setSingleStep(0.1)
+        self.sp_map3d_scale.setSuffix(" ×")
+        self.sp_map3d_scale.setValue(float(self.s.get("map3d_model_scale")))
+        self.sp_map3d_scale.setMinimumWidth(96)
+        self.sp_map3d_scale.setMaximumWidth(116)
+        self.sp_map3d_scale.setToolTip("机体模型相对画面尺寸的倍率；远看太小就调大。")
+        self.sp_map3d_scale.valueChanged.connect(
+            lambda v: self.s.set("map3d_model_scale", float(v)))
+        self._widgets["map3d_model_scale"] = self.sp_map3d_scale
+        row_c.addWidget(QtWidgets.QLabel("模型缩放"))
+        row_c.addWidget(self.sp_map3d_scale)
+        row_c.addSpacing(8)
+        row_c.addWidget(QtWidgets.QLabel("着色"))
+        self.cb_map3d_color = QtWidgets.QComboBox()
+        for val, txt in (("track", "按轨迹"), ("alt", "按高度"), ("speed", "按速度"),
+                         ("mode", "按飞行模式"), ("climb", "爬升率"),
+                         ("vibe", "振动"), ("batt", "电压")):
+            self.cb_map3d_color.addItem(txt, val)
+        self.cb_map3d_color.setCurrentIndex(max(
+            0, self.cb_map3d_color.findData(str(self.s.get("map3d_color")))))
+        self.cb_map3d_color.currentIndexChanged.connect(
+            lambda _i: self.s.set("map3d_color", self.cb_map3d_color.currentData()))
+        self._widgets["map3d_color"] = self.cb_map3d_color
+        row_c.addWidget(self.cb_map3d_color)
+        row_c.addSpacing(8)
+        row_c.addWidget(QtWidgets.QLabel("相机"))
+        self.cb_map3d_cam = QtWidgets.QComboBox()
+        for val, txt in (("orbit", "自由轨道"), ("follow", "跟随"), ("chase", "机尾追踪")):
+            self.cb_map3d_cam.addItem(txt, val)
+        self.cb_map3d_cam.setCurrentIndex(max(
+            0, self.cb_map3d_cam.findData(str(self.s.get("map3d_camera")))))
+        self.cb_map3d_cam.currentIndexChanged.connect(
+            lambda _i: self.s.set("map3d_camera", self.cb_map3d_cam.currentData()))
+        self._widgets["map3d_camera"] = self.cb_map3d_cam
+        row_c.addWidget(self.cb_map3d_cam, 1)
+        form_3d.addRow("显示", self._wrap(row_c))
+
+        row_chk = QtWidgets.QHBoxLayout()
+        for key, txt, tip in (
+                ("map3d_drop_lines", "高度垂线",
+                 "从轨迹向地面画垂线，强化低空离地高度感知。"),
+                ("map3d_body_axes", "机体三轴", "红=右翼、绿=机头、蓝=机顶。"),
+                ("map3d_speed_vector", "速度矢量", "在机体上叠加 ENU 速度方向。"),
+                ("map3d_rfnd_profile", "RFND 剖面",
+                 "按 u - rfnd_dist 叠加机载定高雷达反推的真实地面/障碍物剖面；"
+                 "无 RFND/TERR 报文时自动隐藏。"),
+                ("map3d_curtain", "高度帘幕", "半透明帘幕：轨迹到真实地形。"),
+                ("map3d_trail_mode", "彗尾回放", "只亮最近 N 秒，其余半透明。"),
+                ("map3d_show_waypoints", "规划航线", "显示 CMD 航点与 Home。")):
+            cb = QtWidgets.QCheckBox(txt)
+            cb.setChecked(bool(self.s.get(key)))
+            cb.setToolTip(tip)
+            cb.toggled.connect(lambda v, k=key: self.s.set(k, bool(v)))
+            self._widgets[key] = cb
+            row_chk.addWidget(cb)
+            row_chk.addSpacing(8)
+        row_chk.addStretch(1)
+        form_3d.addRow("叠加", self._wrap(row_chk))
+
+        row_p = QtWidgets.QHBoxLayout()
+        row_p.addWidget(QtWidgets.QLabel("机体尺寸"))
+        self.cb_map3d_size = QtWidgets.QComboBox()
+        for val, txt in (("fixed_px", "固定像素（推荐）"),
+                         ("boost", "距离放大"), ("real", "真实尺寸")):
+            self.cb_map3d_size.addItem(txt, val)
+        self.cb_map3d_size.setCurrentIndex(max(
+            0, self.cb_map3d_size.findData(str(self.s.get("map3d_model_size_mode")))))
+        self.cb_map3d_size.currentIndexChanged.connect(
+            lambda _i: self.s.set("map3d_model_size_mode", self.cb_map3d_size.currentData()))
+        self._widgets["map3d_model_size_mode"] = self.cb_map3d_size
+        row_p.addWidget(self.cb_map3d_size)
+        row_p.addSpacing(8)
+        row_p.addWidget(QtWidgets.QLabel("垂线间距"))
+        self.sp_map3d_spacing = QtWidgets.QDoubleSpinBox()
+        self.sp_map3d_spacing.setRange(2.0, 50.0)
+        self.sp_map3d_spacing.setDecimals(1)
+        self.sp_map3d_spacing.setSingleStep(1.0)
+        self.sp_map3d_spacing.setSuffix(" m")
+        self.sp_map3d_spacing.setValue(float(self.s.get("map3d_drop_spacing_m")))
+        self.sp_map3d_spacing.setMinimumWidth(104)
+        self.sp_map3d_spacing.setMaximumWidth(124)
+        self.sp_map3d_spacing.valueChanged.connect(
+            lambda v: self.s.set("map3d_drop_spacing_m", float(v)))
+        self._widgets["map3d_drop_spacing_m"] = self.sp_map3d_spacing
+        row_p.addWidget(self.sp_map3d_spacing)
+        row_p.addSpacing(8)
+        row_p.addWidget(QtWidgets.QLabel("彗尾秒数"))
+        self.sp_map3d_trail = QtWidgets.QDoubleSpinBox()
+        self.sp_map3d_trail.setRange(2.0, 120.0)
+        self.sp_map3d_trail.setDecimals(1)
+        self.sp_map3d_trail.setSingleStep(1.0)
+        self.sp_map3d_trail.setSuffix(" s")
+        self.sp_map3d_trail.setValue(float(self.s.get("map3d_trail_sec")))
+        self.sp_map3d_trail.setMinimumWidth(104)
+        self.sp_map3d_trail.setMaximumWidth(124)
+        self.sp_map3d_trail.valueChanged.connect(
+            lambda v: self.s.set("map3d_trail_sec", float(v)))
+        self._widgets["map3d_trail_sec"] = self.sp_map3d_trail
+        row_p.addWidget(self.sp_map3d_trail)
+        row_p.addStretch(1)
+        form_3d.addRow("性能与尺寸", self._wrap(row_p))
+
+        form_dem = self._group(lay_3d, "真实地形（DEM 高程）与缓存")
+        row_t = QtWidgets.QHBoxLayout()
+        self.chk_map3d_terrain = QtWidgets.QCheckBox("启用 DEM 真实地形")
+        self.chk_map3d_terrain.setChecked(bool(self.s.get("map3d_terrain")))
+        self.chk_map3d_terrain.setToolTip(
+            "拉取 Terrarium DEM 高程瓦片并贴到地面网格；离线/超时自动退回平面影像。")
+        self.chk_map3d_terrain.toggled.connect(
+            lambda v: self.s.set("map3d_terrain", bool(v)))
+        self._widgets["map3d_terrain"] = self.chk_map3d_terrain
+        row_t.addWidget(self.chk_map3d_terrain)
+        row_t.addSpacing(12)
+        self.chk_map3d_anchor = QtWidgets.QCheckBox("起飞点贴地锚定")
+        self.chk_map3d_anchor.setChecked(bool(self.s.get("map3d_terrain_anchor")))
+        self.chk_map3d_anchor.setToolTip(
+            "把 Home 点强制对齐到该处 DEM 高程，再叠加相对高度，避免 GPS/气压垂直偏差导致穿地或悬空。")
+        self.chk_map3d_anchor.toggled.connect(
+            lambda v: self.s.set("map3d_terrain_anchor", bool(v)))
+        self._widgets["map3d_terrain_anchor"] = self.chk_map3d_anchor
+        row_t.addWidget(self.chk_map3d_anchor)
+        row_t.addSpacing(12)
+        row_t.addWidget(QtWidgets.QLabel("地形夸张"))
+        self.sp_map3d_exag = QtWidgets.QDoubleSpinBox()
+        self.sp_map3d_exag.setRange(1.0, 5.0)
+        self.sp_map3d_exag.setDecimals(1)
+        self.sp_map3d_exag.setSingleStep(0.5)
+        self.sp_map3d_exag.setSuffix(" ×")
+        self.sp_map3d_exag.setValue(float(self.s.get("map3d_terrain_exag")))
+        self.sp_map3d_exag.setMinimumWidth(96)
+        self.sp_map3d_exag.setMaximumWidth(116)
+        self.sp_map3d_exag.setToolTip("地形高度夸张倍率（1×–5×），只放大起伏，不改变贴地锚点。")
+        self.sp_map3d_exag.valueChanged.connect(
+            lambda v: self.s.set("map3d_terrain_exag", float(v)))
+        self._widgets["map3d_terrain_exag"] = self.sp_map3d_exag
+        row_t.addWidget(self.sp_map3d_exag)
+        row_t.addSpacing(12)
+        self.sp_map3d_z = QtWidgets.QDoubleSpinBox()
+        self.sp_map3d_z.setRange(-50.0, 50.0)
+        self.sp_map3d_z.setDecimals(1)
+        self.sp_map3d_z.setSingleStep(1.0)
+        self.sp_map3d_z.setSuffix(" m")
+        self.sp_map3d_z.setValue(float(self.s.get("map3d_z_offset")))
+        self.sp_map3d_z.setMinimumWidth(104)
+        self.sp_map3d_z.setMaximumWidth(124)
+        self.sp_map3d_z.setToolTip("整体 Z 偏移微调（米），修正气压/GPS 垂直偏差导致的穿地或悬空。")
+        self.sp_map3d_z.valueChanged.connect(
+            lambda v: self.s.set("map3d_z_offset", float(v)))
+        self._widgets["map3d_z_offset"] = self.sp_map3d_z
+        row_t.addWidget(QtWidgets.QLabel("Z 偏移"))
+        row_t.addWidget(self.sp_map3d_z)
+        row_t.addStretch(1)
+        form_dem.addRow("地形参数", self._wrap(row_t))
+
+        self.ed_map3d_dem = QtWidgets.QLineEdit(str(self.s.get("map3d_dem_url")))
+        self.ed_map3d_dem.setMinimumWidth(260)
+        self.ed_map3d_dem.setToolTip("Terrarium DEM 瓦片模板，必须含 {z}/{x}/{y}；"
+                                    "留空或格式不对时自动用官方默认源。")
+        self.ed_map3d_dem.editingFinished.connect(
+            lambda: self.s.set("map3d_dem_url", self.ed_map3d_dem.text()))
+        self._widgets["map3d_dem_url"] = self.ed_map3d_dem
+        form_dem.addRow("DEM 源模板", self.ed_map3d_dem)
+
+        # DEM 缓存信息（只读；清理由“缓存”组或手动删目录）
+        try:
+            from apmlog.ui import _dem as _demmod
+            n_dem, b_dem = _demmod.dem_cache_usage()
+            dem_txt = f"{n_dem} 个瓦片 · {b_dem / (1024 * 1024):.1f} MB"
+            dem_path = _demmod.dem_cache_dir()
+        except Exception:                            # noqa: BLE001
+            dem_txt, dem_path = "不可用", ""
+        row_dem = QtWidgets.QHBoxLayout()
+        self.lbl_dem_cache = QtWidgets.QLabel(dem_txt)
+        self.lbl_dem_cache.setToolTip(dem_path)
+        self.lbl_dem_cache.setStyleSheet(
+            f"color:{theme.readable_on(self.lbl_dem_cache, '#8a8f98')};")
+        btn_dem = QtWidgets.QPushButton("打开目录")
+        btn_dem.setToolTip(dem_path or "DEM 缓存目录不可用")
+        btn_dem.clicked.connect(lambda: open_in_explorer(dem_path) if dem_path else None)
+        row_dem.addWidget(self.lbl_dem_cache, 1)
+        row_dem.addWidget(btn_dem)
+        form_dem.addRow("DEM 缓存", self._wrap(row_dem))
+
+        form_map = self._group(lay_3d, "地图与仪表")
         self._add_bool(form_map, "gauge_show", "显示左下角仪表（罗盘 / 姿态球）",
                        "读 ANG/ATT 的姿态报文。没有姿态报文的日志会退回用位移算的地面航迹方位，\n"
                        "并在读数里标出“地迹”。关掉就把左下角完全让给地图。")
+        lay_3d.addStretch(1)
 
         form_dl = self._group(right, "飞控日志下载")
         self._add_int(form_dl, "dl_blocks", 1, 160, " ×90B", "每请求块数",
@@ -1049,6 +1359,8 @@ class SettingsDialog(QtWidgets.QDialog):
                 w.setCurrentIndex(max(0, w.findData(str(v))))
             elif isinstance(w, QtWidgets.QCheckBox):
                 w.setChecked(bool(v))
+            elif isinstance(w, QtWidgets.QLineEdit):
+                w.setText(str(v))
         if hasattr(self, "_mode_btns"):
             self._refresh_mode_colors()
         if hasattr(self, "sp_cache_days"):

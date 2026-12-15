@@ -65,6 +65,13 @@ hiddenimports = [
     "apmlog.ui.settings",
     "apmlog.ui.theme",
     "apmlog.ui.trackmap",
+    # 3D 轨迹地图（阶段 1/2）：懒加载/函数内 import，必须显式列出
+    "apmlog.ui.trackmap3d",
+    "apmlog.ui.mapcolors",
+    "apmlog.ui._gl_math",
+    "apmlog.ui.model3d",
+    "apmlog.ui._dem",
+    "apmlog.ui._export3d",
     "apmlog.ui.eventhelp",
     "apmlog.ui.modecolors",
     "apmlog.ui.overlaydialog",

@@ -45,24 +45,16 @@ MODE_GEODETIC = "geodetic"
 MODE_LOCAL = "local"
 MODE_EMPTY = "empty"
 
-#: 严重度配色（与 model.SEVERITY_LEVELS 对应）
-SEV_COLORS: dict[str, str] = {
-    "info": "#4ea1ff", "hint": "#ffd166", "warn": "#f4a259",
-    "error": "#e76f51", "critical": "#d62828",
-}
-TRACK_FALLBACK_COLOR = "#00e5ff"
+# 严重度配色与色带抽到了 mapcolors（3D 视图也要用；放在 trackmap 里会形成
+# trackmap → trackmap3d → trackmap 的循环）。这里保留同名导出，既有调用方与测试不受影响。
+from .mapcolors import (SEV_COLORS, TRACK_FALLBACK_COLOR, ramp_color,   # noqa: E402
+                        sev_color)
 
 # 字体助手抽到了 _font（仪表浮层也要用，两边互相 import 会成环），
 # 这里保留同名导出，existing 调用方和测试不受影响。
 from ._font import panel_qss as _panel_qss, ui_font, ui_font_family   # noqa: E402
 from .gauges import GaugePanel                                        # noqa: E402
 
-
-
-_RAMP: tuple[tuple[float, tuple[int, int, int]], ...] = (
-    (0.00, (44, 123, 182)), (0.25, (171, 217, 233)), (0.50, (255, 255, 191)),
-    (0.75, (253, 174, 97)), (1.00, (215, 25, 28)),
-)
 
 #: 本地模式像素/米允许范围。
 # 本地坐标就是米，没有瓦片缩放级那种天然上限。以前上限于 400 px/m，
@@ -71,24 +63,6 @@ _RAMP: tuple[tuple[float, tuple[int, int, int]], ...] = (
 # 下限 1e-4 px/m（1 万像素一公里）到上限 1e6 px/m（1 像素一微米），
 # 笔画宽度/网格间距均除以 k 计算，不会因放大而变粗。
 LOCAL_PPM_MIN, LOCAL_PPM_MAX = 1e-4, 1_000_000.0
-
-
-def ramp_color(v: float) -> QtGui.QColor:
-    """[0,1] → 蓝→青→黄→橙→红；nan 返回高对比青绿。"""
-    if not math.isfinite(v):
-        return QtGui.QColor(TRACK_FALLBACK_COLOR)
-    x = min(1.0, max(0.0, v))
-    for (p0, c0), (p1, c1) in zip(_RAMP, _RAMP[1:]):
-        if p0 <= x <= p1:
-            f = 0.0 if p1 == p0 else (x - p0) / (p1 - p0)
-            return QtGui.QColor(int(c0[0] + (c1[0] - c0[0]) * f),
-                                int(c0[1] + (c1[1] - c0[1]) * f),
-                                int(c0[2] + (c1[2] - c0[2]) * f))
-    return QtGui.QColor(_RAMP[-1][1])
-
-
-def sev_color(sev: str) -> QtGui.QColor:
-    return QtGui.QColor(SEV_COLORS.get(str(sev), "#b0b8bf"))
 
 
 def _fmt(v: float, unit: str = "", nd: int = 1) -> str:
@@ -399,6 +373,7 @@ class TrackMapWidget(QtWidgets.QWidget):
     timeChanged = QtCore.Signal(float)          # 点击轨迹 seek
     sourceChanged = QtCore.Signal(str)          # 瓦片源切换
     trackVisibilityChanged = QtCore.Signal(list)   # 勾选变化 → 可见轨迹 key
+    viewModeChanged = QtCore.Signal(str)        # 2D / 3D 视图切换（含降级回 2D）
 
     MAX_TRACK_POINTS = 20000                    # 抽稀上限
     TRACK_PX = 3.0
@@ -436,6 +411,24 @@ class TrackMapWidget(QtWidgets.QWidget):
         self._placeholder_keys: set[tuple[int, int, int]] = set()
         self._local_ppm = 1.0
 
+        # ---------- 2D / 3D 视图状态（3D 未创建时一律走 2D） ----------
+        self._view_mode = "2d"
+        self._view3d: Optional[Any] = None       # TrackMap3DView（懒加载）
+        self._view3d_error = ""                  # 本进程内 3D 不可用的原因
+        self._map3d_opts: dict[str, Any] = {}
+        self._params: dict[str, Any] = {}
+        # 机载测距反推的真实地面剖面（RFND/TERR），3D 未建时先记着
+        self._radar_t = np.empty(0)
+        self._radar_g = np.empty(0)
+        self._radar_label = ""
+        self._modes: list[tuple[float, float, str]] = []
+        self._vibe_t = np.empty(0)
+        self._vibe_v = np.empty(0)
+        self._volt_t = np.empty(0)
+        self._volt_v = np.empty(0)
+        self._waypoints: list[dict[str, Any]] = []
+        self._selection = (float("nan"), float("nan"))
+
         # ---------- 场景 / 图层 ----------
         self._scene = QtWidgets.QGraphicsScene(self)
         self._scene.setBackgroundBrush(QtGui.QColor("#1e242a"))
@@ -462,12 +455,21 @@ class TrackMapWidget(QtWidgets.QWidget):
         self._tiles = TileStore(cache_dir=cache_dir or default_cache_dir(), parent=self)
         self._tiles.tile_ready.connect(self._on_tile_ready)
 
-        # ---------- 布局与覆盖层 ----------
+        # ---------- 布局：顶部 2D/3D 切换 + 堆叠页（3D 懒加载） ----------
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
-        lay.addWidget(self.view)
-        self.status = QtWidgets.QLabel(self)
+        self._view_bar = self._build_view_bar()
+        lay.addWidget(self._view_bar)
+        self._stack = QtWidgets.QStackedWidget(self)
+        self._page2d = QtWidgets.QWidget(self._stack)
+        p2 = QtWidgets.QVBoxLayout(self._page2d)
+        p2.setContentsMargins(0, 0, 0, 0)
+        p2.setSpacing(0)
+        p2.addWidget(self.view, 1)
+        self._stack.addWidget(self._page2d)
+        lay.addWidget(self._stack, 1)
+        self.status = QtWidgets.QLabel(self._page2d)
         self.status.setTextFormat(QtCore.Qt.TextFormat.RichText)
         # 这一行状态文字很长（瓦片/坐标/游标…），默认 QLabel 会把自己的文字宽度当成
         # 最小宽，进而把整个标签区的最小宽顶到 1200+，左侧分隔条就拉不动了。
@@ -478,7 +480,7 @@ class TrackMapWidget(QtWidgets.QWidget):
         self.status.setToolTip("地图状态：数据源 / 缩放 / 光标经纬度 / 游标时刻 / 瓦片缓存与失败数")
         self.status.setStyleSheet(_panel_qss("background:#141a1f; color:#c9d4db; padding:3px 8px;"
                                              "border-top:1px solid #2b3540; font-size:11px;"))
-        lay.addWidget(self.status)
+        p2.addWidget(self.status)
         self._attr = QtWidgets.QLabel(self.view.viewport())
         self._attr.setStyleSheet(_panel_qss("background:rgba(12,16,20,175); color:#e8eef2;"
                                             "padding:1px 6px; border-radius:3px; font-size:11px;"))
@@ -538,6 +540,285 @@ class TrackMapWidget(QtWidgets.QWidget):
         self._refresh_layers()
         self._update_status()
 
+    # ============================================================ 2D / 3D 视图
+    def _build_view_bar(self) -> QtWidgets.QWidget:
+        """顶部视图条：2D/3D 切换 + 3D 状态提示。默认仍进 2D。"""
+        bar = QtWidgets.QWidget(self)
+        bar.setStyleSheet(_panel_qss(
+            "background:#11171c; color:#c9d4db; border-bottom:1px solid #2b3540;"))
+        h = QtWidgets.QHBoxLayout(bar)
+        h.setContentsMargins(7, 2, 8, 2)
+        h.setSpacing(4)
+        lab = QtWidgets.QLabel("视图")
+        lab.setStyleSheet(_panel_qss("color:#9fb0bd; font-size:11px;"))
+        h.addWidget(lab)
+        self.btn_2d = QtWidgets.QToolButton(bar)
+        self.btn_2d.setText("2D")
+        self.btn_2d.setCheckable(True)
+        self.btn_2d.setChecked(True)
+        self.btn_2d.setToolTip("平面地图：卫星影像 / 无 GPS 时的米制网格")
+        self.btn_2d.clicked.connect(lambda _c=False: self.set_view_mode("2d"))
+        self.btn_3d = QtWidgets.QToolButton(bar)
+        self.btn_3d.setText("3D")
+        self.btn_3d.setCheckable(True)
+        self.btn_3d.setToolTip("局部 ENU 三维回放：姿态、高度分层、视觉 Z 轴漂移\n"
+                               "首次点击才创建 OpenGL 视图；不可用时自动回退 2D")
+        self.btn_3d.clicked.connect(lambda _c=False: self.set_view_mode("3d"))
+        for b in (self.btn_2d, self.btn_3d):
+            b.setMinimumWidth(42)
+            b.setStyleSheet(_panel_qss(
+                "QToolButton{background:#1b232a;color:#c9d4db;border:1px solid #33404b;"
+                "border-radius:3px;padding:1px 8px;font-size:11px;}"
+                "QToolButton:checked{background:#2f6fed;color:#ffffff;border-color:#2f6fed;}"))
+            h.addWidget(b)
+        self._view_hint = QtWidgets.QLabel("")
+        self._view_hint.setWordWrap(False)
+        self._view_hint.setStyleSheet(_panel_qss("color:#9fb0bd; font-size:10px;"))
+        self._view_hint.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
+                                      QtWidgets.QSizePolicy.Policy.Fixed)
+        self._view_hint.setMinimumWidth(0)
+        h.addWidget(self._view_hint, 1)
+        bar.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,
+                          QtWidgets.QSizePolicy.Policy.Fixed)
+        return bar
+
+    def _sync_view_buttons(self) -> None:
+        for btn, on in ((self.btn_2d, self._view_mode == "2d"),
+                        (self.btn_3d, self._view_mode == "3d")):
+            btn.blockSignals(True)
+            btn.setChecked(on)
+            btn.blockSignals(False)
+
+    def view_mode(self) -> str:
+        return self._view_mode
+
+    def set_view_mode(self, mode: str, *, remember: bool = True) -> str:
+        """切换 2D/3D。3D 初始化失败会自动回退 2D，并返回实际生效的模式。"""
+        want = "3d" if str(mode).strip().lower() in ("3d", "3", "three") else "2d"
+        if want == "3d":
+            view = self._ensure_3d()
+            if view is None:
+                want = "2d"
+            else:
+                self._push_3d_all()
+                self._stack.setCurrentWidget(view)
+                try:
+                    view.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)
+                except Exception:                    # noqa: BLE001
+                    pass
+        if want == "2d":
+            self._stack.setCurrentWidget(self._page2d)
+            self._push_3d_time(self._last_time)
+        self._view_mode = want
+        self._sync_view_buttons()
+        self._update_3d_hint()
+        if remember:
+            self._persist_view_mode()
+        self.viewModeChanged.emit(self._view_mode)
+        return self._view_mode
+
+    def _persist_view_mode(self) -> None:
+        try:
+            from .settings import settings as _st
+            _st().set("map3d_last_view", self._view_mode)
+        except Exception:                            # noqa: BLE001 记忆失败不影响视图
+            log.debug("3D 视图记忆失败", exc_info=True)
+
+    def _ensure_3d(self):
+        """懒创建 3D 视图；本进程内失败过就不再反复尝试。"""
+        if self._view3d is not None:
+            return self._view3d
+        if self._view3d_error:
+            return None
+        try:
+            from .trackmap3d import TrackMap3DView
+            view = TrackMap3DView(self._stack, tiles=self._tiles, source=self._src)
+            view.failed.connect(self._on_3d_failed)
+            view.timeChanged.connect(self._on_3d_time)
+            view.modelChanged.connect(lambda _mid: self._update_3d_hint())
+            self._stack.addWidget(view)
+            self._view3d = view
+            self._push_3d_all()
+            return view
+        except Exception as exc:                     # noqa: BLE001 3D 创建失败必须降级
+            log.exception("3D 视图创建失败")
+            self._on_3d_failed(f"3D 视图创建失败：{exc}")
+            return None
+
+    def _on_3d_failed(self, reason: str) -> None:
+        """OpenGL 不可用：切回 2D，并把原因留在视图条上（不弹窗、不崩溃）。"""
+        self._view3d_error = str(reason or "OpenGL 不可用")
+        self._view_mode = "2d"
+        try:
+            self._stack.setCurrentWidget(self._page2d)
+        except Exception:                            # noqa: BLE001
+            pass
+        self._sync_view_buttons()
+        self._update_3d_hint()
+        try:
+            self.status.setText(self.status.text() + "　|　3D 不可用，已回退 2D")
+        except Exception:                            # noqa: BLE001
+            pass
+        self.viewModeChanged.emit("2d")
+
+    def _on_3d_time(self, t: float) -> None:
+        """3D 里点击事件/轨迹 → 同步 2D 游标并发 seek（不回环）。"""
+        self.set_time(float(t))
+        self.timeChanged.emit(float(t))
+
+    def _track_specs(self) -> list[dict[str, Any]]:
+        keys = self.legend.keys()
+        want = set(self.legend.visible()) if keys else None
+        out: list[dict[str, Any]] = []
+        for e in self._entries:
+            out.append({"key": e.key, "label": e.label, "color": e.color, "tr": e.tr,
+                        "primary": bool(e.primary),
+                        "visible": True if want is None else (e.key in want)})
+        return out
+
+    def _push_3d_all(self) -> None:
+        view = self._view3d
+        if view is None:
+            return
+        try:
+            if self._map3d_opts:
+                view.set_options(self._map3d_opts)
+            view.set_params(self._params)
+            view.set_scene(self._track_specs(), self._mode)
+            view.set_attitude(self._att_t, self._att_pitch, self._att_roll, self._att_yaw)
+            view.set_altitude(self._alt_t, self._alt_v, self._alt_src or "气压")
+            view.set_events(self._events)
+            view.set_radar_profile(self._radar_t, self._radar_g, self._radar_label)
+            m_t = np.asarray([m[0] for m in self._modes], dtype=float)
+            m_n = [str(m[2]) for m in self._modes]
+            view.set_aux_series(vibe_t=self._vibe_t, vibe_v=self._vibe_v,
+                                volt_t=self._volt_t, volt_v=self._volt_v,
+                                modes_t=m_t, mode_names=m_n)
+            view.set_waypoints(self._waypoints)
+            view.set_selection(*self._selection)
+            view.set_track_follow(self._follow_time)
+            view.set_playback_follow(self._follow)
+            if math.isfinite(float(self._last_time)):
+                view.set_time(float(self._last_time))
+        except Exception:                            # noqa: BLE001 3D 推送失败不影响 2D
+            log.exception("3D 视图数据推送失败")
+
+    def _sync_3d_scene(self) -> None:
+        view = self._view3d
+        if view is None:
+            return
+        try:
+            view.set_scene(self._track_specs(), self._mode)
+            view.set_events(self._events)
+            if math.isfinite(float(self._last_time)):
+                view.set_time(float(self._last_time))
+        except Exception:                            # noqa: BLE001
+            log.exception("3D 轨迹同步失败")
+
+    def _push_3d_time(self, t: float) -> None:
+        view = self._view3d
+        if view is None or t is None:
+            return
+        try:
+            if math.isfinite(float(t)):
+                view.set_time(float(t))
+        except Exception:                            # noqa: BLE001
+            log.debug("3D 时间同步失败", exc_info=True)
+
+    def _update_3d_hint(self) -> None:
+        try:
+            if self._view3d_error:
+                first = next((ln.strip() for ln in str(self._view3d_error).splitlines()
+                              if ln.strip()), "OpenGL 不可用")
+                short = first.split("（", 1)[0].strip()
+                if len(short) > 72:
+                    short = short[:72] + "…"
+                self._view_hint.setText(f"3D 不可用：{short}（已回退 2D）")
+                self._view_hint.setToolTip(self._view3d_error)
+                return
+            if self._view3d is None:
+                self._view_hint.setText("3D：按需加载（首次点击初始化 OpenGL）")
+                self._view_hint.setToolTip("3D 视图在首次切换到 3D 时才创建；"
+                                           "无 OpenGL 环境会自动回退 2D")
+                return
+            info = self._view3d.model_info()
+            tag = "自动" if info.get("auto") else "手动"
+            self._view_hint.setText(f"3D · 机型：{info.get('label')}（{tag}）")
+            self._view_hint.setToolTip(str(info.get("basis") or ""))
+        except Exception:                            # noqa: BLE001
+            log.debug("3D 提示更新失败", exc_info=True)
+
+    def apply_3d_settings(self, opts: Optional[dict[str, Any]] = None) -> None:
+        """设置页或工具栏变更后调用：把 map3d_* 推给 3D（无 3D 时只记着）。"""
+        try:
+            from .trackmap3d import DEFAULT_OPTIONS
+        except Exception:                            # noqa: BLE001
+            return
+        data: dict[str, Any] = {}
+        if opts is None:
+            try:
+                from .settings import settings as _st
+                s = _st()
+                data = {k: s.get(k) for k in DEFAULT_OPTIONS}
+            except Exception:                        # noqa: BLE001
+                data = {}
+        else:
+            data = dict(opts)
+        data = {k: v for k, v in data.items() if k in DEFAULT_OPTIONS and v is not None}
+        self._map3d_opts.update(data)
+        if self._view3d is not None:
+            try:
+                self._view3d.set_options(data)
+            except Exception:                        # noqa: BLE001
+                log.exception("3D 设置应用失败")
+        self._update_3d_hint()
+
+    def apply_default_view(self) -> str:
+        """每次打开日志后按设置决定默认视图（2d / 3d / 记住上次）。"""
+        mode = "2d"
+        try:
+            from .settings import settings as _st
+            s = _st()
+            mode = str(s.get("map3d_default_view") or "2d")
+            if mode == "last":
+                mode = str(s.get("map3d_last_view") or "2d")
+        except Exception:                            # noqa: BLE001
+            mode = "2d"
+        return self.set_view_mode(mode, remember=False)
+
+    def set_params(self, params: Optional[dict[str, Any]]) -> None:
+        """全量参数（store.params()）：用于“按日志参数自动识别机型”。"""
+        self._params = dict(params or {})
+        if self._view3d is not None:
+            try:
+                self._view3d.set_params(self._params)
+            except Exception:                        # noqa: BLE001
+                log.debug("3D 参数同步失败", exc_info=True)
+        self._update_3d_hint()
+
+    def model_info(self) -> dict[str, Any]:
+        """当前 3D 机型与依据（2D 未建 3D 时也按参数推断，便于状态栏显示）。"""
+        if self._view3d is not None:
+            try:
+                return self._view3d.model_info()
+            except Exception:                        # noqa: BLE001
+                pass
+        try:
+            from .model3d import MODELS, detect_model
+            mid = "auto"
+            try:
+                from .settings import settings as _st
+                mid = str(_st().get("map3d_model") or "auto")
+            except Exception:                        # noqa: BLE001
+                mid = "auto"
+            if mid != "auto" and mid in MODELS:
+                return {"id": mid, "label": MODELS[mid].label, "auto": False,
+                        "basis": "手动指定（设置 / 3D 工具栏）", "evidence": {}}
+            return detect_model(self._params).as_dict()
+        except Exception:                            # noqa: BLE001
+            return {"id": "arrow", "label": "箭头 / 坐标系", "auto": True,
+                    "basis": "模型模块不可用", "evidence": {}}
+
     # ================================================================ 公共 API
     def set_tracks(self, tracks) -> None:
         """载入全部轨迹（TrackResult 列表）。
@@ -555,6 +836,7 @@ class TrackMapWidget(QtWidgets.QWidget):
             self.legend.hide()
             self.diff.hide()
             self.set_track(None)
+            self._sync_3d_scene()
             return
         for i, tr in enumerate(items):
             key = str(getattr(tr, "key", "") or f"T{i}")
@@ -571,6 +853,7 @@ class TrackMapWidget(QtWidgets.QWidget):
         if any(not e.primary for e in self._entries):
             self.fit_to_track()                     # 收拢到并集，k 又变了
             self._rebuild_tracks()                  # 按最终缩放重画，别留过期抽稀
+        self._sync_3d_scene()
 
     def visible_tracks(self) -> list[str]:
         """当前勾选的轨迹。
@@ -597,6 +880,7 @@ class TrackMapWidget(QtWidgets.QWidget):
             self._reset_data()
             self._show_placeholder("该日志无位置数据")
             self._update_status()
+            self._sync_3d_scene()
             return
         kind = str(getattr(tr, "kind", "local"))
         self._mode = MODE_GEODETIC if kind == "geodetic" and bool(getattr(tr, "has_geodetic", False)) \
@@ -620,10 +904,16 @@ class TrackMapWidget(QtWidgets.QWidget):
         self.fit_to_track()
         self._draw_track()
         self._update_status()
+        self._sync_3d_scene()
 
     def set_events(self, events: Sequence[dict]) -> None:
         self._events = [dict(e) for e in (events or [])]
         self._rebuild_markers()
+        if self._view3d is not None:
+            try:
+                self._view3d.set_events(self._events)
+            except Exception:                        # noqa: BLE001
+                log.debug("3D 事件同步失败", exc_info=True)
 
     def set_regions(self, regions: Sequence[dict]) -> None:
         self._regions = [dict(r) for r in (regions or [])]
@@ -743,6 +1033,75 @@ class TrackMapWidget(QtWidgets.QWidget):
         else:
             self.gauges.setToolTip("播放或点航迹时，这里的罗盘、姿态球、高度带会跟着走")
         self._push_gauge(self._last_time)
+        if self._view3d is not None:
+            try:
+                self._view3d.set_attitude(self._att_t, self._att_pitch,
+                                          self._att_roll, self._att_yaw)
+            except Exception:                        # noqa: BLE001
+                log.debug("3D 姿态同步失败", exc_info=True)
+
+    def set_radar_profile(self, t, ground, label: str = "") -> None:
+        """喂机载测距反推的真实地面剖面（RFND/TERR）。
+
+        ``ground`` 为相对起飞点的地面高度（米）；没有报文时传空数组清空。
+        水平坐标由 3D 视图按主轨迹在对应时刻插值，这里只存时间线。
+        """
+        arr = lambda x: np.asarray(x if x is not None else [], dtype=float)   # noqa: E731
+        ts, gs = arr(t)[:], arr(ground)[:]
+        n = min(ts.size, gs.size)
+        self._radar_t, self._radar_g = ts[:n], gs[:n]
+        self._radar_label = str(label or "")
+        if self._view3d is not None:
+            try:
+                self._view3d.set_radar_profile(self._radar_t, self._radar_g,
+                                               self._radar_label)
+            except Exception:                        # noqa: BLE001
+                log.debug("3D 雷达剖面同步失败", exc_info=True)
+
+    def set_modes(self, modes: Sequence[tuple[float, float, str]]) -> None:
+        self._modes = [tuple(m) for m in (modes or [])]
+        self._push_map_aux()
+
+    def set_aux_series(self, *, vibe_t=None, vibe_v=None, volt_t=None, volt_v=None) -> None:
+        arr = lambda x: np.asarray(x if x is not None else [], dtype=float)   # noqa: E731
+        if vibe_t is not None or vibe_v is not None:
+            a, b = arr(vibe_t), arr(vibe_v)
+            n = min(a.size, b.size)
+            self._vibe_t, self._vibe_v = a[:n], b[:n]
+        if volt_t is not None or volt_v is not None:
+            a, b = arr(volt_t), arr(volt_v)
+            n = min(a.size, b.size)
+            self._volt_t, self._volt_v = a[:n], b[:n]
+        self._push_map_aux()
+
+    def set_waypoints(self, waypoints: Sequence[dict]) -> None:
+        self._waypoints = [dict(w) for w in (waypoints or [])]
+        if self._view3d is not None:
+            try:
+                self._view3d.set_waypoints(self._waypoints)
+            except Exception:                        # noqa: BLE001
+                log.debug("3D 航点同步失败", exc_info=True)
+
+    def set_selection(self, t0: float, t1: float) -> None:
+        self._selection = (float(t0), float(t1))
+        if self._view3d is not None:
+            try:
+                self._view3d.set_selection(*self._selection)
+            except Exception:                        # noqa: BLE001
+                log.debug("3D 选区同步失败", exc_info=True)
+
+    def _push_map_aux(self) -> None:
+        view = self._view3d
+        if view is None:
+            return
+        try:
+            m_t = np.asarray([m[0] for m in self._modes], dtype=float)
+            m_n = [str(m[2]) for m in self._modes]
+            view.set_aux_series(vibe_t=self._vibe_t, vibe_v=self._vibe_v,
+                                volt_t=self._volt_t, volt_v=self._volt_v,
+                                modes_t=m_t, mode_names=m_n)
+        except Exception:                            # noqa: BLE001
+            log.debug("3D 辅助序列同步失败", exc_info=True)
 
     def set_altitude(self, t, alt, source: str = "气压") -> None:
         """喂一条备选高度时间线（米，相对起飞点），只在没航迹时用它。
@@ -756,6 +1115,11 @@ class TrackMapWidget(QtWidgets.QWidget):
         self._alt_t, self._alt_v = self._alt_t[:n], self._alt_v[:n]
         self._alt_src = source or "气压"
         self._push_gauge(self._last_time)
+        if self._view3d is not None:
+            try:
+                self._view3d.set_altitude(self._alt_t, self._alt_v, self._alt_src)
+            except Exception:                        # noqa: BLE001
+                log.debug("3D 高度同步失败", exc_info=True)
 
     def set_battery(self, t, volt, curr=None) -> None:
         """喂电池电压/电流时间线（BATT.Volt / BATT.Curr）。
@@ -788,6 +1152,11 @@ class TrackMapWidget(QtWidgets.QWidget):
             if self._follow_time and self._last_time is not None                     and math.isfinite(float(self._last_time)):
                 self._playhead = float(self._last_time)
         self._redraw_follow()
+        if self._view3d is not None:
+            try:
+                self._view3d.set_track_follow(self._follow_time)
+            except Exception:                        # noqa: BLE001
+                log.debug("3D 轨迹跟随同步失败", exc_info=True)
 
     def track_follow(self) -> bool:
         return self._follow_time
@@ -805,6 +1174,11 @@ class TrackMapWidget(QtWidgets.QWidget):
         self._playhead = tt
         if self._follow_time and not self._ph_timer.isActive():
             self._ph_timer.start()
+        if self._view3d is not None:
+            try:
+                self._view3d.set_playhead(tt)
+            except Exception:                        # noqa: BLE001
+                log.debug("3D 播放头同步失败", exc_info=True)
 
     def _redraw_follow(self) -> None:
         if self._mode == MODE_EMPTY:
@@ -824,6 +1198,7 @@ class TrackMapWidget(QtWidgets.QWidget):
     def set_time(self, t: float) -> None:
         """移动播放指针；**不回发 timeChanged**。"""
         self._last_time = float(t)
+        self._push_3d_time(float(t))
         if self._follow_time and math.isfinite(float(t)):
             self.set_playhead(float(t))          # 跟随模式下轨迹跟着长出来
         if self._t.size == 0 or not math.isfinite(t):
@@ -941,6 +1316,11 @@ class TrackMapWidget(QtWidgets.QWidget):
             self._set_local_ppm(max(LOCAL_PPM_MIN, min(LOCAL_PPM_MAX, k)))
         self.view.centerOn(cx, cy)
         self._refresh_layers()
+        if self._view3d is not None:
+            try:
+                self._view3d.fit_view()
+            except Exception:                        # noqa: BLE001
+                log.debug("3D 视野适配失败", exc_info=True)
 
     def add_source(self, name: str, url_template: str, attribution: str,
                    datum: str = "WGS84", max_zoom: int = 19,
@@ -982,6 +1362,11 @@ class TrackMapWidget(QtWidgets.QWidget):
             self._rebuild_markers()
         self._refresh_layers()
         self.sourceChanged.emit(src.name)
+        if self._view3d is not None:
+            try:
+                self._view3d.set_source(src)
+            except Exception:                        # noqa: BLE001
+                log.debug("3D 瓦片源同步失败", exc_info=True)
 
     def sources(self) -> list[str]:
         return list(self._order)
@@ -992,11 +1377,18 @@ class TrackMapWidget(QtWidgets.QWidget):
     def set_playback_follow(self, on: bool) -> None:
         """播放时地图是否跟随游标平移。"""
         self._follow = bool(on)
+        if self._view3d is not None:
+            try:
+                self._view3d.set_playback_follow(self._follow)
+            except Exception:                        # noqa: BLE001
+                log.debug("3D 播放跟随同步失败", exc_info=True)
 
     def closeEvent(self, ev: QtGui.QCloseEvent) -> None:
         """关窗时确定性地中止网络回调，避免退出阶段析构竞态。"""
         try:
             self._refresh.stop()
+            if self._view3d is not None:
+                self._view3d.close()
             self._tiles.shutdown()
             self._hide_all_tiles()
         except RuntimeError:
@@ -1005,6 +1397,8 @@ class TrackMapWidget(QtWidgets.QWidget):
 
     def export_png(self, path: str) -> bool:
         try:
+            if self._view_mode == "3d" and self._view3d is not None:
+                return bool(self._view3d.export_png(path))
             ok = bool(self.grab().save(path, "PNG"))
             if not ok:
                 log.warning("PNG 保存失败: %s", path)
@@ -1032,7 +1426,10 @@ class TrackMapWidget(QtWidgets.QWidget):
                 "center_wgs84": (round(lat, 6), round(lon, 6)),
                 "points": int(self._sx.size), "tiles_visible": len(self._tile_items),
                 "tile_stats": dict(self._tiles.stats), "inflight": self._tiles.inflight(),
-                "pending": self._tiles.pending()}
+                "pending": self._tiles.pending(),
+                "view_mode": self._view_mode,
+                "view3d": (self._view3d.state() if self._view3d is not None
+                           else {"available": False, "reason": self._view3d_error})}
 
     # ================================================================ 交互回调
     def zoom_by(self, dz: float, anchor: QtCore.QPoint) -> None:
@@ -1654,6 +2051,11 @@ class TrackMapWidget(QtWidgets.QWidget):
         self._draw_others()
         self._expand_local_rect()
         self._update_diff()                          # 勾选变了，差异预估值同步刷新
+        if self._view3d is not None:
+            try:
+                self._view3d.set_visible(want)
+            except Exception:                        # noqa: BLE001
+                log.debug("3D 轨迹可见性同步失败", exc_info=True)
         self.trackVisibilityChanged.emit(sorted(want))
 
     def _set_layer_visible(self, layer: "_Layer", on: bool) -> None:

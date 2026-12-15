@@ -765,3 +765,49 @@ QT_QPA_PLATFORM=offscreen .venv/Scripts/python.exe -m pytest tests -q
 | --- | --- | --- |
 | `APMLogViewer-0.1.3-win64-setup.exe` | 45,117,756 B | `0e740c97fd68628a34f01eaa267abc8fffbbc54e5a987954aafec06e5eb65b9c` |
 | `APMLogViewer-0.1.3-win64.zip` | 65,131,970 B | `4a92e835712e80da86f1daa155509e9e44e6819a625babbb1475789d30b63b5b` |
+
+## 16. 地图仪表新增实时功率读数（2026-12-01）
+
+地图页左下角仪表原来只有「电压 / 电流」两个原始量，现在在电流后面接一个**实时功率**。
+
+- **算法**：`P = U × I`，电压电流取 `trackmap._push_batt()` 里**同一个采样点 j**（既不插值也不跨点凑），单位 W。
+- **格式**：`功率 2382.0 W`——与相邻读数同一个写法（中文标签 + 空格 + 数值 + 空格 + 单位），三位整数也照常显示；整行仍用全角空格分隔、8 pt 字号。
+- **缺值与零值**：任一读数缺失（NaN）或 ≤ 0 时**不显示功率**，电压/电流本身仍按原规则显示（`0.00 V` / `0.0 A`）。  
+  依据：未上电/未解锁时 `BAT.Curr` 常见 0，若照乘会得到`功率 0.0 W`，看起来像真实读数；现有实现把 0 当作占位值。
+- **同步刷新**：功率没有独立的定时器或缓存，跟着 `set_battery()` 走；播放指针、时间线拖动、超出 3 s 窗口整行隐藏的行为与电压/电流完全一致。
+- **宽度**：`GaugePanel.sizeHint()` 原先把宽度写死成「三个表盘 + 52 px」，加功率后读数行会超宽被 `QLabel` 裁掉，现改为按 `QFontMetrics` 实测「姿态行 / 电量行」宽度，与表盘宽取大者（默认 DPI 下 276 px，长读数 342 px）。
+- **测试**：`tests/test_gauges.py` 新增 7 条（乘积与格式、缺电压、缺电流、零电流、零电压、零值后恢复、面板宽度足够）。  
+  `tests/test_gauges.py` **72 passed**；`test_gauges + test_multitrack_ui + test_trackmap_local + test_track_follow + test_app_load` **165 passed**；全量回归 **1060 passed / 3 skipped / 23 subtests passed（10 分 00 秒）**。
+- **真机日志核对**（`2026-10-29 14-18-00.bin`，39,779 组 BATT 采样）：6 个时间点功率与 U×I 逐一相符（如 53.91 V × 44.2 A → `功率 2382.0 W`）；`t=65.70 s` 电流为 0 时只显示电压/电流，不显示功率；超出 3 s 窗口整行隐藏。
+
+---
+
+## 17. 0.1.4（2026-12-15）
+
+### 17.1 新增：3D 轨迹地图、机身姿态回放、DEM 地形与设置页重构
+
+- **2D / 3D 视图切换与局部 ENU 三维场景**（`apmlog/ui/trackmap3d.py`、`apmlog/ui/_gl_math.py`、`apmlog/ui/mapcolors.py`）：
+  - 基于内置 `PySide6.QtOpenGL` / `QOpenGLWidget`（OpenGL 3.3 Core，不引入 `QtWebEngine`，零新增第三方依赖）；默认进 2D，首次切 3D 懒加载，无 GL 环境自动安全回退 2D 且顶部状态栏单行截断。
+  - `FrameMatrices` 统一每帧 `PV * M` 与动态 `near/far`；缓存 `int` `uniformLocation` 并采用单义 `setUniformValue1f`；支持 `aboutToBeDestroyed` 资源重建与 `APMLOG_GL_DEBUG=1` 调试日志。
+- **3D 机身姿态回放与自动机型识别**（`apmlog/ui/model3d.py`）：
+  - 内置 8 种程序化机型（四轴 X/H/+、六轴 X、八轴 X、固定翼、垂起固定翼、箭头）并预留 `register_model()`；按日志全量参数（`FRAME_CLASS` / `FRAME_TYPE` / `Q_ENABLE` / `Q_FRAME_*` 等）自动识别默认机型，支持手动切换与 3 种尺寸模式（`fixed_px` / `boost` / `real`）；姿态采用最短角 yaw 平滑插值。
+- **DEM 真实地形与机载测距地面剖面**（`apmlog/ui/_dem.py`）：
+  - 支持免费免 Key 的 Terrarium DEM 瓦片异步拉取与本地缓存（离线/超时自动退回平面影像）、64×64 高程三角网、`GL_POLYGON_OFFSET_FILL` 防 Z-fighting、纹理 Mipmap、25% 外扩边缘渐隐与天空渐变背景；支持起飞点贴地锚定、地形夸张倍率（1×–5×）、Z 偏移微调、穿地标红警告，以及 `RFND`/`TERR` 雷达真实地面剖面线。
+- **可读性、分析与导出**（`apmlog/ui/_export3d.py`、`apmlog/app.py`）：
+  - 轨迹单 VBO + shader 时间裁剪/彗尾回放（播放零重建 VBO）；新增飞行模式/爬升率/VIBE/电压着色、按米距抽稀垂线、半透明高度帘幕、CMD 规划航线与航点竖杆、Home/起降标记、3D 指北针、中心处比例尺、图例色条、可折叠左上信息块、悬停 tooltip、PNG 截图与 KMZ/KML 导出；播放栏明确显示区间起止 `播放 t=...（t_start–t_end） xx%`。
+- **设置页同步升级**（`apmlog/ui/settings.py`）：
+  - 在保持无滚动条前提下重构为「常规与告警」「地图与 3D」双分页，新增全部 3D 设置项，窗口居中并限制在可用屏幕内（1080p 下外框 1255×914）。
+
+### 17.2 版本与验证
+
+- 版本号 **0.1.4**（`apmlog/__init__.py`、`packaging/installer.iss` 同步；`packaging/apmlogviewer.spec` 与 `apmlogviewer-linux.spec` 已补齐全部 3D/DEM/导出模块）。
+- 回归测试：3D / DEM / 数学导出 / 设置 / 告警 / 播放共 **168 passed**；真机 GPU OpenGL 3.3 Core（`APMLOG_GL_DEBUG=1`）验证 **0 条 GL 错误、0 条警告**。
+
+### 17.3 产物（Windows x64）
+
+| 文件 | 大小 | sha256 |
+| --- | --- | --- |
+| `APMLogViewer-0.1.4-win64-setup.exe` | 45,295,796 B | `faf03bb20689a62bf7be97be78750d13356fb33cc667fa25ef67ceb74dcb8562` |
+| `APMLogViewer-0.1.4-win64.zip` | 65,312,920 B | `7a6e4645e73ba335e52214f3e4ab04d0b21f39aa659623b1b935cae38119526d` |
+
+> Ubuntu 0.1.4（`.deb` / `.tar.gz`）与 macOS 0.1.4 待环境就绪后补发。

@@ -79,6 +79,15 @@ hiddenimports = [
     "apmlog.ui.settings",
     "apmlog.ui.theme",
     "apmlog.ui.trackmap",
+    # 3D 轨迹地图（阶段 1/2）：这些模块是 trackmap 在函数内/顶层懒加载的，
+    # 静态分析看不到，漏了就会在切 3D 时 ModuleNotFoundError。
+    "apmlog.ui.trackmap3d",
+    "apmlog.ui.mapcolors",
+    "apmlog.ui._gl_math",
+    "apmlog.ui.model3d",
+    "apmlog.ui._dem",
+    "apmlog.ui._export3d",
+    "apmlog.ui.trackdiffpanel",
     # pymavlink：DFReader 走 FMT 自描述解析；v20/ardupilotmega 方言是生成的纯 py 大模块，
     # 只在函数里 import，最容易被漏，必须显式列出（漏了的征兆：加载 .BIN 直接 ImportError）。
     "pymavlink",
