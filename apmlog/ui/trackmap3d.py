@@ -626,30 +626,39 @@ class _Hud(QtWidgets.QWidget):
             yy += 16
 
     def _paint_compass(self, p: QtGui.QPainter, fm: QtGui.QFontMetrics) -> None:
-        """3D 指北针：跟随相机 yaw/pitch，N 始终指向北方。"""
-        cx = self.width() - 40
-        cy = 10 + (self._legend_height() if (self._color_title or self._legend) else 0) + 34
+        """3D 指北针：跟随相机实际注视方位，红针 N 始终指向屏幕上的真实正北。"""
+        cx = self.width() - 42
+        cy = 10 + (self._legend_height() if (self._color_title or self._legend) else 0) + 40
         r = 22
         p.setPen(QtCore.Qt.PenStyle.NoPen)
         p.setBrush(QtGui.QColor(12, 16, 20, 170))
         p.drawEllipse(QtCore.QPointF(cx, cy), r + 3, r + 3)
         p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 55), 1.0))
         p.drawEllipse(QtCore.QPointF(cx, cy), r, r)
-        ang = math.radians(-self._yaw)
-        nx = cx + r * 0.82 * math.sin(ang)
-        ny = cy - r * 0.82 * math.cos(ang)
+        view_hdg = gm.camera_view_heading(self._yaw, self._pitch)
+        ang = math.radians(-view_hdg)
+        sn, cs = math.sin(ang), math.cos(ang)
+        nx = cx + r * 0.80 * sn
+        ny = cy - r * 0.80 * cs
+        sx = cx - r * 0.52 * sn
+        sy = cy + r * 0.52 * cs
+        p.setPen(QtGui.QPen(QtGui.QColor(180, 195, 206, 140), 1.6))
+        p.drawLine(QtCore.QPointF(cx, cy), QtCore.QPointF(sx, sy))
         p.setPen(QtGui.QPen(QtGui.QColor("#ff5a4f"), 2.2))
         p.drawLine(QtCore.QPointF(cx, cy), QtCore.QPointF(nx, ny))
         p.setBrush(QtGui.QColor("#ff5a4f"))
         p.setPen(QtCore.Qt.PenStyle.NoPen)
-        p.drawEllipse(QtCore.QPointF(nx, ny), 3.2, 3.2)
+        p.drawEllipse(QtCore.QPointF(nx, ny), 3.0, 3.0)
+        lx = cx + (r + 8) * sn
+        ly = cy - (r + 8) * cs
         p.setPen(QtGui.QColor("#e8eef2"))
-        p.drawText(QtCore.QRectF(nx - 8, ny - 17, 16, 14),
+        p.drawText(QtCore.QRectF(lx - 8, ly - 7, 16, 14),
                    QtCore.Qt.AlignmentFlag.AlignCenter, "N")
+        hdg_disp = int(round(view_hdg)) % 360
         p.setPen(QtGui.QColor("#9fb0bd"))
-        p.drawText(QtCore.QRectF(self.width() - 166, cy + r + 6, 156, 16),
+        p.drawText(QtCore.QRectF(self.width() - 176, cy + r + 16, 166, 16),
                    QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
-                   f"航向 {self._yaw:+.0f}° · 俯角 {self._pitch:.0f}°")
+                   f"视角 {hdg_disp}° · 俯角 {self._pitch:.0f}°")
 
 
 # --------------------------------------------------------------------------- #
@@ -905,6 +914,8 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
             self._dem_requested.clear()
             self._dem_failed = False
             self._dem_timer.stop()
+        if "map3d_camera" in changed:
+            self._apply_camera_to_time()
         if any(k in ("map3d_color", "map3d_drop_lines", "map3d_terrain",
                      "map3d_terrain_anchor", "map3d_terrain_exag",
                      "map3d_z_offset", "map3d_dem_url",
@@ -984,6 +995,7 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
         n = min(ts.size, pi.size, ro.size, ya.size)
         self._att_t, self._att_pitch = ts[:n], pi[:n]
         self._att_roll, self._att_yaw = ro[:n], ya[:n]
+        self._update_hud()
         self.update()
 
     def set_altitude(self, t, alt, source: str = "气压") -> None:
@@ -1146,7 +1158,9 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
                 "mode": self._mode, "tracks": len(self._tracks),
                 "visible": self.visible_tracks(), "time": self._time,
                 "model": self.model_info(), "camera": dict(
-                    yaw=round(self._cam.yaw, 1), pitch=round(self._cam.pitch, 1),
+                    yaw=round(self._cam.yaw, 1),
+                    heading=round(self._cam.view_heading(), 1),
+                    pitch=round(self._cam.pitch, 1),
                     distance=round(self._cam.distance, 2)),
                 "options": dict(self._opts),
                 "ground": (self._ground_meta.key() if self._ground_meta else None),
@@ -1350,14 +1364,8 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
             return None
         return primary.interp(float(self._time))
 
-    def _current_heading(self) -> float:
-        if self._att_t.size and math.isfinite(float(self._time)):
-            i = int(np.searchsorted(self._att_t, self._time))
-            i = max(0, min(i, self._att_t.size - 1))
-            if abs(float(self._att_t[i]) - float(self._time)) <= 2.0:
-                v = float(self._att_yaw[i])
-                if math.isfinite(v):
-                    return v
+    def _ground_track_heading(self) -> float:
+        """无飞控姿态时按主轨迹相邻点估算地迹方位角（度，[0, 360)，0=正北）。"""
         tracks = self._visible_tracks() or self._tracks
         primary = next((t for t in tracks if t.primary), tracks[0] if tracks else None)
         if primary is None or primary.t.size < 2 or not math.isfinite(float(self._time)):
@@ -1368,18 +1376,35 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
         dn = float(primary.n[i] - primary.n[i - 1])
         if abs(de) < 1e-9 and abs(dn) < 1e-9:
             return float("nan")
-        return math.degrees(math.atan2(de, dn))
+        return math.degrees(math.atan2(de, dn)) % 360.0
 
-    def _current_attitude(self) -> tuple[float, float, float]:
-        """返回 (roll, pitch, yaw)；ATT 用最短角平滑插值，无数据时用地迹方位兜底。"""
+    def _current_heading(self) -> float:
+        """返回当前时刻机头航向（度，[0, 360)）：优先平滑插值 ATT/ANG，否则退回地迹方位。"""
+        _r, _p, yaw = gm.interp_attitude(
+            float(self._time), self._att_t, self._att_roll,
+            self._att_pitch, self._att_yaw, max_gap_s=2.0)
+        if math.isfinite(yaw):
+            return yaw % 360.0
+        return self._ground_track_heading()
+
+    def _current_attitude_detail(self) -> tuple[float, float, float, str]:
+        """返回 (roll, pitch, yaw, source)；source 为 '飞控' / '地迹' / ''。"""
         roll, pitch, yaw = gm.interp_attitude(
             float(self._time), self._att_t, self._att_roll,
             self._att_pitch, self._att_yaw, max_gap_s=2.0)
-        if not math.isfinite(yaw):
-            yaw = self._current_heading()
-        return (0.0 if not math.isfinite(roll) else roll,
-                0.0 if not math.isfinite(pitch) else pitch,
-                0.0 if not math.isfinite(yaw) else yaw)
+        if math.isfinite(yaw):
+            return (0.0 if not math.isfinite(roll) else roll,
+                    0.0 if not math.isfinite(pitch) else pitch,
+                    yaw % 360.0, "飞控")
+        gt = self._ground_track_heading()
+        if math.isfinite(gt):
+            return (0.0, 0.0, gt, "地迹")
+        return (0.0, 0.0, 0.0, "")
+
+    def _current_attitude(self) -> tuple[float, float, float]:
+        """返回 (roll, pitch, yaw)；ATT 用最短角平滑插值，无数据时用地迹方位兜底。"""
+        roll, pitch, yaw, _src = self._current_attitude_detail()
+        return (roll, pitch, yaw)
 
     # ================================================================ 地面
     def _wgs_bbox(self) -> Optional[tuple[float, float, float, float]]:
@@ -3021,6 +3046,13 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
                        "chase": "机尾追踪"}.get(str(self._opts.get("map3d_camera")), "")
             lines = [f"3D · {mode_txt}",
                      f"轨迹 {len(self._visible_tracks())} 条 · {color_txt} · 相机 {cam_txt}"]
+            roll, pitch, yaw, att_src = self._current_attitude_detail()
+            if att_src == "飞控":
+                lines.append(
+                    f"机身：航向 {int(round(yaw)) % 360}°（飞控）"
+                    f" · 俯仰 {pitch:+.1f}° · 横滚 {roll:+.1f}°")
+            elif att_src == "地迹":
+                lines.append(f"机身：航向 {int(round(yaw)) % 360}°（地迹）")
             if self._mode == MODE_GEODETIC:
                 datum = str(getattr(self._src, "datum", "WGS84"))
                 lines.append(f"底图：{self._src.name}（{datum}）")

@@ -168,13 +168,25 @@ def _norm(v) -> np.ndarray:
     return a / n if n > _EPS else np.array([0.0, 0.0, 1.0])
 
 
+def camera_view_heading(yaw_deg: float, pitch_deg: float) -> float:
+    """相机实际注视方位角（度，[0, 360)，0=正北、90=正东、180=正南、270=正西）。
+
+    ``OrbitCamera.yaw`` 表示相机眼睛相对目标的方位（0°=相机在正北朝南看），
+    因此水平注视方向为 ``(yaw + 180°) % 360°``；当 ``|pitch| > 89°`` 进入
+    俯视锁北模式时，``up()`` 固定指向正北 ``+Y``，屏幕上方即为正北（0°）。
+    """
+    if abs(_f(pitch_deg)) > 89.0:
+        return 0.0
+    return (_f(yaw_deg) + 180.0) % 360.0
+
+
 @dataclass
 class OrbitCamera:
     """球坐标轨道相机。target 为 ENU 注视点，distance 为米，角度为度。"""
 
     target: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float64))
     distance: float = 100.0
-    yaw: float = -35.0
+    yaw: float = -145.0
     pitch: float = 30.0
     fov: float = 45.0
     min_distance: float = 0.5
@@ -194,6 +206,10 @@ class OrbitCamera:
     def up(self) -> np.ndarray:
         """俯视时改用 +Y（北）作 up，避免 lookAt 退化且保证“北朝上”。"""
         return np.array([0.0, 1.0, 0.0]) if abs(_f(self.pitch)) > 89.0 else np.array([0.0, 0.0, 1.0])
+
+    def view_heading(self) -> float:
+        """返回相机当前注视方位角（度，[0, 360)，0=正北、顺时针）。"""
+        return camera_view_heading(self.yaw, self.pitch)
 
     def view(self) -> np.ndarray:
         return look_at(self.eye(), self.target, self.up())
@@ -248,13 +264,15 @@ class OrbitCamera:
         """快捷视角：top / east / north / iso。"""
         n = str(name or "").lower()
         if n in ("top", "俯视", "顶视"):
-            self.yaw, self.pitch = 0.0, 89.4
+            # 相机放在正南侧（yaw=180°）：俯视锁北与微微抬起视角衔接平滑，不会 180° 翻转
+            self.yaw, self.pitch = 180.0, 89.4
         elif n in ("east", "东向", "东视"):
             self.yaw, self.pitch = 90.0, 0.0
         elif n in ("north", "北向", "北视"):
             self.yaw, self.pitch = 0.0, 0.0
         else:
-            self.yaw, self.pitch = -35.0, 32.0
+            # 相机在西南侧朝东北 35° 看：与 2D 地图“上北右东”方位一致
+            self.yaw, self.pitch = -145.0, 32.0
 
 
 @dataclass

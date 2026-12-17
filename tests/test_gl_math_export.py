@@ -53,6 +53,42 @@ class TestGlMathExtensions(unittest.TestCase):
         self.assertAlmostEqual(pp, 0.0, places=6)
         self.assertAlmostEqual(yy, 0.0, places=6)
 
+    def test_camera_view_heading_matches_projected_world_north(self) -> None:
+        """指北针角度必须与真实正北 (0, 1, 0) 在屏幕上的投影方向一致，不能差 180°。"""
+        # 四个基本朝向 + 斜向：验证屏幕投影正北方向与 (-sin(view_hdg), -cos(view_hdg)) 一致
+        for yaw in (0.0, 90.0, 180.0, -180.0, -90.0, -35.0, -145.0, 42.0):
+            cam = gm.OrbitCamera(target=np.zeros(3), distance=100.0, yaw=yaw, pitch=35.0)
+            vh = gm.camera_view_heading(cam.yaw, cam.pitch)
+            self.assertAlmostEqual(vh, cam.view_heading(), places=6)
+            mvp = cam.mvp(800, 600)
+            o_xy, _, _ = gm.project(mvp, np.array([0.0, 0.0, 0.0]), 800, 600)
+            n_xy, _, _ = gm.project(mvp, np.array([0.0, 10.0, 0.0]), 800, 600)
+            d_screen = n_xy - o_xy
+            d_screen = d_screen / float(np.linalg.norm(d_screen))
+            ang = math.radians(-vh)
+            d_compass = np.array([math.sin(ang), -math.cos(ang)])
+            # 透视俯角下水平投影有轻微纵横压缩，但象限与方向余弦必须高度同向（> 0.9）
+            self.assertGreater(float(np.dot(d_screen, d_compass)), 0.9,
+                               f"yaw={yaw}, view_hdg={vh}, screen={d_screen}, compass={d_compass}")
+
+    def test_top_preset_stays_north_up_when_tilting_down(self) -> None:
+        """俯视切出到 88° 时屏幕正北仍应朝上，不能瞬间 180° 翻转。"""
+        cam = gm.OrbitCamera(target=np.zeros(3), distance=100.0)
+        cam.preset("top")
+        self.assertAlmostEqual(cam.view_heading(), 0.0, places=6)
+        cam.orbit(0.0, -2.0)  # 从 89.4° 微微抬离俯视
+        self.assertAlmostEqual(cam.view_heading(), 0.0, places=6)
+        mvp = cam.mvp(800, 600)
+        o_xy, _, _ = gm.project(mvp, np.array([0.0, 0.0, 0.0]), 800, 600)
+        n_xy, _, _ = gm.project(mvp, np.array([0.0, 10.0, 0.0]), 800, 600)
+        self.assertLess(float(n_xy[1] - o_xy[1]), -5.0, "俯视微调后正北应仍在屏幕上方")
+
+    def test_chase_yaw_matches_view_heading(self) -> None:
+        """机尾追踪相机 yaw=(hdg+180) 对应的 view_heading 应严格等于机身航向 hdg。"""
+        for hdg in (0.0, 10.0, 90.0, 180.0, 270.0, 355.0):
+            cam_yaw = (hdg + 180.0 + 180.0) % 360.0 - 180.0
+            self.assertAlmostEqual(gm.camera_view_heading(cam_yaw, 18.0), hdg % 360.0, places=6)
+
     def test_world_per_pixel_and_model_scale_modes(self) -> None:
         wpp = gm.world_per_pixel(100.0, 45.0, 800)
         self.assertAlmostEqual(wpp, 200.0 * math.tan(math.radians(22.5)) / 800.0, places=6)
