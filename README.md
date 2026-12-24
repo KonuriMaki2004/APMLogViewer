@@ -1,5 +1,7 @@
 # APMLogViewer
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
+
 ArduCopter 飞行日志（DataFlash `.BIN`）分析工具。面向 **Copter 4.6.x / 4.7.x**版本固件，
 具体功能为运行轨迹绘制、曲线绘制、告警信息、参数查询、下载日志。
 
