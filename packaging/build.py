@@ -235,6 +235,9 @@ def build(args) -> dict:
         print("   |", ln, flush=True)
     if proc.returncode != 0 or not OUT_EXE.is_file():
         _die(f"PyInstaller 失败（rc={proc.returncode}），见 {log_path}")
+    cmd_src = PKG / "apmlog.cmd"
+    if cmd_src.is_file():
+        shutil.copy2(cmd_src, DIST / APP / "apmlog.cmd")
     return {"rc": proc.returncode, "seconds": round(dt, 1), "log": str(log_path)}
 
 

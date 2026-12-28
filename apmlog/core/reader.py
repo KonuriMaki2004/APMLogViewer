@@ -151,7 +151,17 @@ _MIN_TRACK_POINTS = 5
 #:  多条轨迹、由地图在本地 ENU 坐标系里叠画。实际事故：开发中间快照（19:19）也把
 #:  schema 写成 3 但内容是“无轨迹”，文件 size/mtime 又没变，is_fresh() 无法区分
 #:  → 脏缓存永远读不到轨迹。语义变一点就必须 bump，不许复用同一个号。)
-SCHEMA_VERSION = 4
+#:  v4→5：**损坏帧 TimeUS 保护**——SD 卡坏扇区可能产生单条异常 TimeUS（如 10^18 µs 或
+#:  单帧前/后跳变），旧版直接写入 tc_max 并在下一帧误判重启，把整份日志后半段整体偏移数亿小时；
+#:  现版过滤越界 TimeUS 并对大幅跳变/回退做连续多帧确认，不 bump 会继续复用已被污染的旧缓存。)
+SCHEMA_VERSION = 5
+
+# 时间戳健壮性门槛（防 SD 卡坏帧/误同步污染整条时间轴）
+_MAX_VALID_TIMEUS: int = 365 * 86400 * 1_000_000   # 365 天（微秒）；超过或 <0 一律视为损坏帧
+_MAX_FORWARD_STEP_US: int = 300 * 1_000_000        # 单步前跳 >5 分钟需连续多帧确认
+_BACKWARD_STEP_US: int = 1_000_000                 # 回退 >1 秒需连续多帧确认才视为真实重启
+_JUMP_CONFIRM_COUNT: int = 3                       # 连续 3 帧一致才确认真实暂停/重启
+_JUMP_CHAIN_TOL_US: int = 10 * 1_000_000           # 确认链相邻帧最大正向间隔 10 秒
 
 # 位置质量门槛（真机实测出来的，不是拍脑袋）：
 #   Copter 4.6.3 无 GNSS 锁定时仍会写 GPS：NSats=0 / HDop=99.99 / Lat=Lng=0
@@ -335,22 +345,89 @@ def build(path: str | Path, progress: ProgressFn = None, force: bool = False) ->
     seg = 0
     seg_bounds: list[tuple[int, float, float]] = []
     n_msg = 0
-    n_bad = 0
+    n_bad_recv = 0
+    n_bad_ts = 0
     last_prog = 0.0
+    # 疑似异常跳变/回退暂存队列：每项 (raw_us, name, vals, d, inst)
+    pending_jump: list[tuple[int, str, Optional[dict[str, float]], Optional[dict[str, Any]], int]] = []
+
+    def _commit_msg(
+        raw_us_opt: Optional[int],
+        m_name: str,
+        m_vals: Optional[dict[str, float]],
+        m_d: Optional[dict[str, Any]],
+        m_inst: int,
+    ) -> None:
+        nonlocal cum, tc_max, prev_raw, seg
+        if raw_us_opt is not None:
+            if prev_raw is not None and raw_us_opt < prev_raw - _BACKWARD_STEP_US:
+                # 经多帧确认的真实时间回退：视为日志重启/多次上电，开新段，tc 保持连续
+                if not seg_bounds and math.isfinite(tc_max):
+                    seg_bounds.append((0, 0.0, tc_max))
+                elif seg_bounds:
+                    seg_bounds[-1] = (seg_bounds[-1][0], seg_bounds[-1][1], tc_max)
+                seg += 1
+                cum = tc_max + 1e-3
+                seg_bounds.append((seg, cum + raw_us_opt * 1e-6, cum + raw_us_opt * 1e-6))
+            prev_raw = raw_us_opt
+            t_s = raw_us_opt * 1e-6
+            tc_s = cum + t_s
+            if tc_s > tc_max:
+                tc_max = tc_s
+        else:
+            t_s, tc_s = NAN, (tc_max if math.isfinite(tc_max) else 0.0)
+
+        if m_name == "FILE" and m_d is not None:
+            fname = m_d.get("FileName")
+            data = m_d.get("Data")
+            if isinstance(fname, str) and isinstance(data, (bytes, bytearray)) and fname:
+                total = sum(len(v) for v in files.get(fname, {}).values())
+                if total + len(data) <= MAX_FILE_BYTES and \
+                        sum(len(v) for f in files.values() for v in f.values()) + len(data) <= MAX_FILES_TOTAL:
+                    files.setdefault(fname, {})[int(m_d.get("Offset") or 0)] = bytes(data)
+                if fname not in file_seen:
+                    file_seen.add(fname)
+                    r_ev = evmod.raw_from_message("FILE", {"FileName": fname,
+                                                           "Offset": m_d.get("Offset"),
+                                                           "Length": m_d.get("Length")}, tc_s)
+                    if r_ev:
+                        raw_events.append(r_ev)
+            return
+
+        if math.isnan(tc_s):
+            return
+
+        if m_name not in bufs:
+            bufs[m_name] = _Buf()
+        row_vals = m_vals if m_vals is not None else (_numeric_scalars(m_d) if m_d is not None else {})
+        bufs[m_name].add_row(tc_s, t_s, m_inst, seg, row_vals)
+
+        if m_name in EVENT_TYPES and m_d is not None:
+            r_ev = evmod.raw_from_message(m_name, m_d, tc_s)
+            if r_ev is not None:
+                raw_events.append(r_ev)
+            if m_name in ("MSG", "MSGB", "MSGT", "MSGS"):
+                txt = r_ev.get("text") if r_ev and "text" in r_ev else ""
+                if not txt:
+                    txt = str(m_d.get("Message") or m_d.get("Msg") or m_d.get("Text") or "")
+                if txt:
+                    msg_texts.append((tc_s, txt))
 
     while True:
         try:
             m = dfp.recv_msg()
         except Exception as exc:                    # 单条坏消息不能终止整份日志
-            n_bad += 1
+            n_bad_recv += 1
             log.debug("recv_msg 异常: %s", exc)
-            if n_bad > 200:
+            if n_bad_recv > 200:
                 break
             continue
         if m is None:
             break
         n_msg += 1
         name = m.get_type()
+        if name in ("FMT", "FMT2"):
+            continue
         # 快路径（2026-10-29 性能修复）：绝大多数报文（ATT/IMU/VIBE/XKF1/BAT…）只需要
         # 数值列 + TimeUS + 实例号。以前对 2.6M 条报文都调 to_dict() 再扫一遍字典，
         # 光这两步就占 70 s。这里改为按 FMT 预先算好数值列的下标/转换/倍数，直接从
@@ -358,12 +435,30 @@ def build(path: str | Path, progress: ProgressFn = None, force: bool = False) ->
         # 特殊类型（FMT/PARM/FILE/VER/UNIT…）与事件类型仍走 to_dict()，它们很少。
         vals: Optional[dict[str, float]] = None
         d: Optional[dict[str, Any]] = None
+        inst = -1
         if name in _SLOW_TYPES:
             try:
                 d = m.to_dict()
             except Exception:
                 continue
+            if name == "PARM":
+                params.append({"name": d.get("Name"), "value": d.get("Value"),
+                               "default": d.get("Default")})
+                continue
+            if name == "VER":
+                ver.update({k: v for k, v in d.items() if isinstance(v, (str, int, float))})
+                continue
+            if name == "UNIT":
+                uid = d.get("Id")
+                lab = d.get("Label")
+                if uid is not None and isinstance(lab, str):
+                    units[str(int(uid))] = lab
+                continue
+            if name == "FMTU":
+                fmt_units.append({k: v for k, v in d.items() if isinstance(v, (str, int))})
+                continue
             raw_t = d.get("TimeUS")
+            inst = _instance_of(d)
         else:
             plan = plans.get(name)
             if plan is None:
@@ -385,83 +480,51 @@ def build(path: str | Path, progress: ProgressFn = None, force: bool = False) ->
                 except Exception:
                     vals[k] = NAN
             raw_t = vals.get("TimeUS")
-        if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool):
+            inst = _instance_of_plan(els, pinst)
+
+        if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool) and math.isfinite(float(raw_t)):
             raw_us = int(raw_t)
-            if prev_raw is not None and raw_us < prev_raw - 1_000_000:
-                # 时间回退：视为日志重启/多次上电，开新段，tc 保持连续
-                seg += 1
-                cum = tc_max + 1e-3
-                if seg_bounds:
-                    seg_bounds[-1] = (seg_bounds[-1][0], seg_bounds[-1][1], tc_max)
-            prev_raw = raw_us
-            t = raw_us * 1e-6
-            tc = cum + t
-            if tc > tc_max:
-                tc_max = tc
+            if raw_us < 0 or raw_us > _MAX_VALID_TIMEUS:
+                n_bad_ts += 1
+                continue
+            in_normal = (
+                prev_raw is None
+                or (prev_raw - _BACKWARD_STEP_US <= raw_us <= prev_raw + _MAX_FORWARD_STEP_US)
+            )
+            if in_normal:
+                if pending_jump:
+                    # 后续帧已回归原时间轴：暂存帧全部为损坏跳变，直接丢弃
+                    n_bad_ts += len(pending_jump)
+                    pending_jump.clear()
+                _commit_msg(raw_us, name, vals, d, inst)
+            else:
+                if (
+                    pending_jump
+                    and (pending_jump[-1][0] - _BACKWARD_STEP_US
+                         <= raw_us
+                         <= pending_jump[-1][0] + _JUMP_CHAIN_TOL_US)
+                ):
+                    pending_jump.append((raw_us, name, vals, d, inst))
+                else:
+                    if pending_jump:
+                        n_bad_ts += len(pending_jump)
+                    pending_jump = [(raw_us, name, vals, d, inst)]
+                if len(pending_jump) >= _JUMP_CONFIRM_COUNT:
+                    for p_ru, p_nm, p_vl, p_d, p_in in pending_jump:
+                        _commit_msg(p_ru, p_nm, p_vl, p_d, p_in)
+                    pending_jump.clear()
         else:
-            t, tc = NAN, (tc_max if math.isfinite(tc_max) else 0.0)
-
-        if name in ("FMT", "FMT2"):
-            continue
-        if name == "PARM":
-            params.append({"name": d.get("Name"), "value": d.get("Value"),
-                           "default": d.get("Default")})
-            continue
-        if name == "VER":
-            ver.update({k: v for k, v in d.items() if isinstance(v, (str, int, float))})
-            continue
-        if name == "UNIT":
-            uid = d.get("Id")
-            lab = d.get("Label")
-            if uid is not None and isinstance(lab, str):
-                units[str(int(uid))] = lab
-            continue
-        if name == "FMTU":
-            fmt_units.append({k: v for k, v in d.items() if isinstance(v, (str, int))})
-            continue
-        if name == "FILE":
-            fname = d.get("FileName")
-            data = d.get("Data")
-            if isinstance(fname, str) and isinstance(data, (bytes, bytearray)) and fname:
-                total = sum(len(v) for v in files.get(fname, {}).values())
-                if total + len(data) <= MAX_FILE_BYTES and \
-                        sum(len(v) for f in files.values() for v in f.values()) + len(data) <= MAX_FILES_TOTAL:
-                    files.setdefault(fname, {})[int(d.get("Offset") or 0)] = bytes(data)
-                if fname not in file_seen:
-                    file_seen.add(fname)
-                    r = evmod.raw_from_message("FILE", {"FileName": fname,
-                                                        "Offset": d.get("Offset"),
-                                                        "Length": d.get("Length")}, tc)
-                    if r:
-                        raw_events.append(r)
-            continue
-
-        if math.isnan(tc):
-            continue
-
-        if name not in bufs:
-            bufs[name] = _Buf()
-        if vals is None:
-            vals = _numeric_scalars(d)
-        inst = _instance_of(d) if d is not None else _instance_of_plan(m._elements, pinst)
-        bufs[name].add_row(tc, t, inst, seg, vals)
-
-        if name in EVENT_TYPES and d is not None:
-            r = evmod.raw_from_message(name, d, tc)
-            if r is not None:
-                raw_events.append(r)
-        if name in ("MSG", "MSGB", "MSGT", "MSGS"):
-            txt = r.get("text") if r and "text" in r else ""
-            if not txt:
-                txt = str(d.get("Message") or d.get("Msg") or d.get("Text") or "")
-            if txt:
-                msg_texts.append((tc, txt))
+            _commit_msg(None, name, vals, d, inst)
 
         off = getattr(dfp, "offset", 0) or 0
         now = time.time()
         if progress and now - last_prog > 0.15:
             last_prog = now
             progress(min(0.97, off / max(size, 1)), f"解析 {name}（{off * 100 // max(size, 1)}%）")
+
+    if pending_jump:
+        n_bad_ts += len(pending_jump)
+        pending_jump.clear()
 
     try:
         dfp.close()
@@ -532,6 +595,10 @@ def build(path: str | Path, progress: ProgressFn = None, force: bool = False) ->
 
     # ---------------- 概要 ---------------- #
     stats = summarize(types_meta, bufs, msg_texts, ver, params, track_meta, tc_max)
+    if n_bad_ts > 0:
+        stats.setdefault("warnings", []).append(
+            f"已自动过滤 {n_bad_ts} 条时间戳异常损坏帧（防 SD 卡坏块污染时间轴）"
+        )
     bat = bat_semantics(types_meta, params)
 
     index = {
@@ -545,7 +612,8 @@ def build(path: str | Path, progress: ProgressFn = None, force: bool = False) ->
         "parser": "pymavlink.DFReader",
         "seconds": round(time.time() - t0, 2),
         "n_messages": n_msg,
-        "n_bad": n_bad,
+        "n_bad": n_bad_recv + n_bad_ts,
+        "n_bad_ts": n_bad_ts,
         "segments": [[int(s), float(a), float(b)] for s, a, b in seg_bounds],
         "t_end": float(tc_max),
         "types": types_meta,

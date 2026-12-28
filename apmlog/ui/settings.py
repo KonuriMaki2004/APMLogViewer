@@ -50,10 +50,10 @@ DEFAULTS: dict[str, Any] = {
     "tip_font_pt": 0,          # 0 = 跟随应用字体
     "lane_min_h": 132,         # 每条泳道最小像元高
     "ui_theme": "system",      # 界面主题 system|light|dark|custom
-    "c_window": "#f2f3f5",     # 自定义：控件/窗口底色
-    "c_base": "#ffffff",       # 自定义：输入区与时间线底色
-    "c_text": "#1f2328",       # 自定义：正文文字
-    "c_accent": "#2f6fed",     # 自定义：选中与游标强调色
+    "c_window": theme.CUSTOM_DEFAULTS["c_window"],   # 自定义：控件/窗口底色
+    "c_base": theme.CUSTOM_DEFAULTS["c_base"],       # 自定义：输入区与时间线底色
+    "c_text": theme.CUSTOM_DEFAULTS["c_text"],       # 自定义：正文文字
+    "c_accent": theme.CUSTOM_DEFAULTS["c_accent"],   # 自定义：选中与游标强调色
     "theme": "light",          # 曲线主题 light|dark
     "badge_tol_px": 9.0,       # 事件徽标悬停命中容差
     "refine_debounce_ms": 350,  # 滚轮放大后回内核重取数的去抖
@@ -423,7 +423,14 @@ def install_tip_style(app: QtWidgets.QApplication, base_style: str = "Fusion") -
         style = _TipStyle(base_style) if base_style.lower() in keys else _TipStyle()
         app.setStyle(style)
         app._apmlog_tip_style = style
-        return isinstance(app.style(), _TipStyle)
+        cur = app.style()
+        if isinstance(cur, _TipStyle):
+            return True
+        # 全局 QSS 开启时 Qt 会用 QStyleSheetStyle 包住外层，底层的 baseStyle 仍是 _TipStyle
+        base_fn = getattr(cur, "baseStyle", None)
+        if callable(base_fn) and isinstance(base_fn(), _TipStyle):
+            return True
+        return cur.styleHint(QtWidgets.QStyle.StyleHint.SH_ToolTip_WakeUpDelay) == settings().tip_wake_ms()
     except Exception as exc:                                                    # noqa: BLE001
         log.warning("tooltip 样式代理安装失败：%s", exc)
         return False

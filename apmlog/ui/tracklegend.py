@@ -34,8 +34,8 @@ TRACK_COLORS: tuple[str, ...] = (
     "#7dd3fc",   # 浅蓝
 )
 
-_BG = ("background: rgba(18, 22, 26, 205);"
-       "border: 1px solid rgba(255,255,255,64); border-radius: 7px;")
+_BG = ("background: rgba(13, 18, 26, 218);"
+       "border: 1px solid rgba(148, 163, 184, 58); border-radius: 10px;")
 
 
 class TrackLegendPanel(QtWidgets.QWidget):
@@ -119,6 +119,7 @@ class TrackLegendPanel(QtWidgets.QWidget):
         for spec in specs:
             key, label, color, n, primary = spec[:5]
             enabled = bool(spec[5]) if len(spec) > 5 else True
+            tip = str(spec[6] or "") if len(spec) > 6 else ""
             row = self.Row()
             row.key, row.label, row.color = str(key), str(label), str(color)
             row.n, row.primary = int(n), bool(primary)
@@ -140,6 +141,8 @@ class TrackLegendPanel(QtWidgets.QWidget):
                 cb.setEnabled(False)
                 cb.setToolTip("当前底图是真实地图，而这条轨迹只有本地米坐标（无经纬度、"
                               "也无 ORGN 原点），叠上去会把米当度面错位，所以不画。")
+            elif tip:
+                cb.setToolTip(tip)
             cnt = QtWidgets.QLabel(f"{row.n}", host)
             cnt.setFont(ui_font(8.0))
             cnt.setStyleSheet(panel_qss("color:#9fb0bd;"))

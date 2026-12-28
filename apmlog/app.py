@@ -19,6 +19,7 @@ import csv
 import json
 import logging
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -37,6 +38,7 @@ from apmlog.ui._font import ui_font
 from apmlog.ui.linkpanel import LinkPanel
 from apmlog.ui.presets import PRESETS, PRESET_BY_ID, build_lanes
 from apmlog.ui.loading import LoadingOverlay
+from apmlog.ui.motion import CollapsibleSidebar, SegmentedNavBar
 from apmlog.ui.scandialog import ScanController
 from apmlog.ui.seriesplot import OVERLAY_COLORS, SEVERITY_CN, LaneSpec, SeriesPlot
 from apmlog.ui.settings import (CacheJanitor, Settings, SettingsDialog, apply_tip_font,
@@ -46,6 +48,7 @@ from apmlog.ui import modecolors as _modecolors
 from apmlog.ui import theme as ui_theme
 from apmlog.ui.overlaydialog import OverlayDialog
 from apmlog.ui.eventhelp import EventHelpDialog
+from apmlog.ui.gauges import normalize_rc_array
 from apmlog.ui.trackmap import TrackMapWidget
 from apmlog.plugins.api import PlotSelection
 from apmlog.plugins.manager import FAILED, PluginManager
@@ -790,8 +793,23 @@ class MainWindow(QtWidgets.QMainWindow):
             log.debug("插件信号连接失败", exc_info=True)
         self._load_plugins_safely()
         self._restore_view()
+        self._rpc: Any = None
         self.set_status("打开一份 .BIN 日志开始分析（支持拖拽）")
         self.log_list.refresh_requested.connect(lambda p: self.load(p))
+
+    def start_rpc(self, port: Optional[int] = None) -> int:
+        """启动本地回环 RPC 端口（127.0.0.1），失败不影响 GUI 正常使用。"""
+        if self._rpc is not None:
+            return int(getattr(self._rpc, "port", 0))
+        try:
+            from apmlog.rpc import GuiRpcServer
+            srv = GuiRpcServer(self, port=port)
+            actual = srv.start()
+            self._rpc = srv
+            return actual
+        except Exception:                            # noqa: BLE001 RPC 失败绝不拖垮主窗
+            log.debug("本地 RPC 端口启动失败", exc_info=True)
+            return 0
 
     # ---------------- 构建 ----------------
     def _build_widgets(self) -> None:
@@ -858,11 +876,16 @@ class MainWindow(QtWidgets.QMainWindow):
         pv.addLayout(prow)
         pv.addWidget(self.param_table, 1)
         self.tabs = QtWidgets.QTabWidget()
+        self.tabs.setObjectName("MainTabs")
+        self.tabs.setDocumentMode(True)
         self.tabs.addTab(self.map, "轨迹地图")
         self.tabs.addTab(self._chart_panel(), "曲线")
         self.tabs.addTab(self.alert_table, "告警")
         self.tabs.addTab(self.event_table, "事件")
         self.tabs.addTab(self._param_view, "参数")
+        self.tabs.tabBar().hide()
+        self.nav_bar = SegmentedNavBar()
+        self._sync_nav_bar()
 
     def _chart_panel(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
@@ -906,50 +929,149 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _build_layout(self) -> None:
         outer = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        outer.setHandleWidth(2)
         inner = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
+        inner.setHandleWidth(2)
         left = QtWidgets.QWidget()
         llay = QtWidgets.QVBoxLayout(left)
         llay.setContentsMargins(0, 0, 0, 0)
+        llay.setSpacing(6)
         llay.addWidget(self.log_list, 3)
         llay.addWidget(self.channel_tree, 2)
-        inner.addWidget(left)
+        self.sidebar = CollapsibleSidebar(left, default_width=292)
+        inner.addWidget(self.sidebar)
         inner.addWidget(self.tabs)
-        inner.setSizes([300, 1100])
+        inner.setSizes([292, 1108])
+
+        self._timeline_dock = QtWidgets.QWidget()
+        self._timeline_dock.setObjectName("TimelineDock")
+        dlay = QtWidgets.QVBoxLayout(self._timeline_dock)
+        dlay.setContentsMargins(6, 4, 6, 4)
+        dlay.setSpacing(2)
+        dlay.addWidget(self.play_bar)
+        dlay.addWidget(self.timeline, 1)
+
         outer.addWidget(inner)
-        outer.addWidget(self.play_bar)
-        outer.addWidget(self.timeline)
-        outer.setSizes([748, 26, 132])
+        outer.addWidget(self._timeline_dock)
+        outer.setSizes([756, 152])
         self.setCentralWidget(outer)
         self.setAcceptDrops(True)
-        # 读取遮罩：盖在右侧标签区内容区上，父级是 tabs，所以窗口/分隔条拖动时
-        # 由 eventFilter 跟着重算几何；标签条不盖，用户仍能看到自己在哪页。
+        # 读取遮罩：盖在右侧内容区上，窗口/分隔条拖动时由 eventFilter 跟着重算几何
         self.loading = LoadingOverlay(self.tabs)
 
         tb = QtWidgets.QToolBar("主工具栏")
+        tb.setObjectName("MainToolbar")
         tb.setMovable(False)
-        tb.setIconSize(QtCore.QSize(18, 18))
-        self.act_open = tb.addAction("打开日志…")
-        self.act_dir = tb.addAction("打开目录…")
-        self.act_force = tb.addAction("强制重新索引")
-        self.act_link = tb.addAction("连接飞控（下载日志）…")
-        tb.addSeparator()
-        self.act_prev = tb.addAction("← 上一告警")
-        self.act_next = tb.addAction("下一告警 →")
-        tb.addSeparator()
-        self.act_refresh = tb.addAction("刷新视图")
-        self.act_forget = tb.addAction("清除视图记忆")
+        tb.setFloatable(False)
+        tb.setIconSize(QtCore.QSize(16, 16))
+        tb.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextOnly)
+
+        self.btn_sidebar = QtWidgets.QToolButton()
+        self.btn_sidebar.setText("☰")
+        self.btn_sidebar.setCheckable(True)
+        self.btn_sidebar.setChecked(True)
+        self.btn_sidebar.setToolTip("展开/收起左侧日志与通道抽屉（Ctrl+B）")
+        self.btn_sidebar.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_sidebar.clicked.connect(lambda: self.sidebar.toggle())
+        self.sidebar.collapsedChanged.connect(lambda c: self.btn_sidebar.setChecked(not c))
+        tb.addWidget(self.btn_sidebar)
+        sc_sb = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+B"), self)
+        sc_sb.activated.connect(self.sidebar.toggle)
+
+        self.act_open = tb.addAction("打开")
+        self.act_open.setToolTip("打开单份 .BIN DataFlash 日志")
+        self.act_dir = tb.addAction("目录")
+        self.act_dir.setToolTip("扫描并打开日志目录")
+        self.act_link = tb.addAction("飞控")
+        self.act_link.setToolTip("连接飞控（下载日志 / 查看参数）")
+
+        sp_l = QtWidgets.QWidget()
+        sp_l.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred)
+        tb.addWidget(sp_l)
+
+        tb.addWidget(self.nav_bar)
+
+        sp_r = QtWidgets.QWidget()
+        sp_r.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred)
+        tb.addWidget(sp_r)
+
+        self.act_prev = tb.addAction("←")
+        self.act_prev.setToolTip("上一告警")
+        self.act_next = tb.addAction("→")
+        self.act_next.setToolTip("下一告警")
+
+        # 较少频操作收进“更多”下拉，保持顶栏清爽
+        self.act_force = QtGui.QAction("强制重新索引", self)
+        self.act_refresh = QtGui.QAction("刷新视图", self)
+        self.act_forget = QtGui.QAction("清除视图记忆", self)
+        more_menu = QtWidgets.QMenu(self)
+        more_menu.addAction(self.act_force)
+        more_menu.addAction(self.act_refresh)
+        more_menu.addAction(self.act_forget)
+        self.btn_more = QtWidgets.QToolButton()
+        self.btn_more.setText("⋯")
+        self.btn_more.setToolTip("更多视图与索引操作")
+        self.btn_more.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_more.setMenu(more_menu)
+        self.btn_more.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        tb.addWidget(self.btn_more)
+
+        self.btn_theme = QtWidgets.QToolButton()
+        self.btn_theme.setText("☾")
+        self.btn_theme.setToolTip("一键切换深色 / 浅色界面主题")
+        self.btn_theme.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.btn_theme.clicked.connect(self._toggle_dark_light)
+        tb.addWidget(self.btn_theme)
+
         tb.addSeparator()
         self.act_settings = tb.addAction("设置")
         self.act_plugins = tb.addAction("插件")
         self.act_plugins.setToolTip("插件：从外部目录加载扩展（告警规则、合成通道、预设、曲线工具、"
                                     "地图图层、标签页、导出器）")
-        tb.addAction("关于", self._about)
+        self.act_about = tb.addAction("关于", self._about)
         self.addToolBar(QtCore.Qt.ToolBarArea.TopToolBarArea, tb)
         sb = self.statusBar()
-        # 状态文本只走左侧的 showMessage。以前还挂了一个右侧 permanent QLabel，
-        # 同一句话左石各一份，用户要求只留左侧。
         self._status_text = ""
         sb.messageChanged.connect(self._on_status_message)
+
+    def _sync_nav_bar(self) -> None:
+        """保持顶部平滑分段导航条与底层 QTabWidget 1:1 同步。"""
+        if not hasattr(self, "nav_bar"):
+            return
+        titles = [self.tabs.tabText(i) for i in range(self.tabs.count())]
+        self.nav_bar.set_items(titles, current=self.tabs.currentIndex())
+        self._update_nav_alert_badge()
+
+    def _update_nav_alert_badge(self) -> None:
+        if not hasattr(self, "nav_bar"):
+            return
+        idx = self.tabs.indexOf(self.alert_table)
+        if idx < 0:
+            return
+        n = len(self._alerts)
+        if n > 0:
+            has_crit = any(getattr(a, "severity", "") in ("critical", "error") for a in self._alerts)
+            self.nav_bar.set_badge(idx, str(n), "#ef4444" if has_crit else "#f59e0b")
+        else:
+            self.nav_bar.set_badge(idx, "")
+
+    def _toggle_dark_light(self) -> None:
+        """顶部一键在深色与浅色主题间切换。"""
+        s = get_settings()
+        cur = str(s.get("ui_theme") or "system")
+        is_dark = (cur == "dark") or (cur == "system" and ui_theme.system_scheme() == "dark")
+        s.set("ui_theme", "light" if is_dark else "dark")
+
+    def _sync_theme_button(self) -> None:
+        if not hasattr(self, "btn_theme"):
+            return
+        try:
+            cur = str(get_settings().get("ui_theme") or "system")
+            is_dark = (cur == "dark") or (cur == "system" and ui_theme.system_scheme() == "dark")
+            self.btn_theme.setText("☀" if is_dark else "☾")
+            self.btn_theme.setToolTip("切换为浅色主题" if is_dark else "切换为深色主题")
+        except Exception:  # noqa: BLE001
+            pass
 
     def _wire(self) -> None:
         self.act_open.triggered.connect(self._choose_file)
@@ -1006,6 +1128,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.alert_table.helpRequested.connect(self._open_alert_help)
         self.event_table.seekRequested.connect(self._on_time)
         self.event_table.helpRequested.connect(self._open_event_help)
+        self.nav_bar.indexClicked.connect(self.tabs.setCurrentIndex)
+        self.tabs.currentChanged.connect(lambda i: self.nav_bar.set_current(i, animate=True))
         self.tabs.currentChanged.connect(
             lambda i: self._apply(keep_window=True, cheap=True) if i in (1, 2, 3, 4) else None)
 
@@ -1101,6 +1225,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._events = store.events()
         self._alerts = self._compute_alerts()
         self.alert_table.set_alerts(self._alerts)
+        self._update_nav_alert_badge()
         self.event_table.set_events(self._events)
         self.param_table.set_params(store.params())
         self._refilter_params()
@@ -1123,7 +1248,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._feed_radar()
         self._feed_map_aux()
         self._feed_battery()
+        self._feed_rc_sticks()
         self._feed_attitude()
+        if self._cursor_t is None and self.map._rc_t.size:
+            self._on_time(self.timeline.span()[0])
         crit = sum(1 for a in self._alerts if a.severity == "critical")
         err = sum(1 for a in self._alerts if a.severity == "error")
         warn = sum(1 for a in self._alerts if a.severity == "warn")
@@ -1250,38 +1378,43 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:                            # noqa: BLE001
             log.debug("电池电压序列读取失败", exc_info=True)
 
-        # CMD 规划航线：只取有经纬度的航点（Cmd=16 NAV_WAYPOINT / 22 NAV_TAKEOFF）
+        # CMD 规划航线：优先复用 mission 模块已解析的完整航点（兼容 CMD.CId 与旧版 CMD.Cmd）
         try:
-            la, lo = _ser("CMD.Lat"), _ser("CMD.Lng")
-            cmd = _ser("CMD.Cmd")
-            alt = _ser("CMD.Alt")
             wps: list[dict[str, Any]] = []
-            if la is not None and lo is not None and la.t.size and lo.t.size:
-                n = min(la.t.size, lo.t.size)
-                lat = np.asarray(la.v[:n], dtype=float)
-                lon = np.asarray(lo.v[:n], dtype=float)
-                codes = (np.interp(la.t[:n], cmd.t, cmd.v) if cmd is not None and cmd.t.size
-                         else np.full(n, 16.0))
-                alts = (np.interp(la.t[:n], alt.t, alt.v) if alt is not None and alt.t.size
-                        else np.full(n, np.nan))
-                tr = self.store.track()
-                home_alt = float("nan")
-                if tr is not None and getattr(tr, "home", None) and len(tr.home) >= 3:
-                    try:
-                        home_alt = float(tr.home[2])
-                    except (TypeError, ValueError):
-                        home_alt = float("nan")
-                for i in range(n):
-                    if not (math.isfinite(lat[i]) and math.isfinite(lon[i])):
-                        continue
-                    if int(round(codes[i])) not in (16, 22):
-                        continue
-                    z = alts[i]
-                    if math.isfinite(home_alt) and math.isfinite(z):
-                        z = z - home_alt
-                    wps.append({"seq": len(wps) + 1, "lat": float(lat[i]),
-                                "lon": float(lon[i]),
-                                "alt": float(z) if math.isfinite(z) else None})
+            trs_all = self.store.tracks() if hasattr(self.store, "tracks") else []
+            m_tr = next((t for t in trs_all if getattr(t, "key", "") == "MISSION"), None)
+            if m_tr is not None and isinstance(getattr(m_tr, "mission_info", None), dict):
+                wps = [dict(w) for w in (m_tr.mission_info.get("waypoints") or [])]
+            if not wps:
+                la, lo = _ser("CMD.Lat"), _ser("CMD.Lng")
+                cmd = _ser("CMD.CId") or _ser("CMD.Cmd")
+                alt = _ser("CMD.Alt")
+                if la is not None and lo is not None and la.t.size and lo.t.size:
+                    n = min(la.t.size, lo.t.size)
+                    lat = np.asarray(la.v[:n], dtype=float)
+                    lon = np.asarray(lo.v[:n], dtype=float)
+                    codes = (np.interp(la.t[:n], cmd.t, cmd.v) if cmd is not None and cmd.t.size
+                             else np.full(n, 16.0))
+                    alts = (np.interp(la.t[:n], alt.t, alt.v) if alt is not None and alt.t.size
+                            else np.full(n, np.nan))
+                    tr = self.store.track()
+                    home_alt = float("nan")
+                    if tr is not None and getattr(tr, "home", None) and len(tr.home) >= 3:
+                        try:
+                            home_alt = float(tr.home[2])
+                        except (TypeError, ValueError):
+                            home_alt = float("nan")
+                    for i in range(n):
+                        if not (math.isfinite(lat[i]) and math.isfinite(lon[i])):
+                            continue
+                        if int(round(codes[i])) not in (16, 22, 82):
+                            continue
+                        z = alts[i]
+                        if math.isfinite(home_alt) and math.isfinite(z):
+                            z = z - home_alt
+                        wps.append({"seq": len(wps) + 1, "lat": float(lat[i]),
+                                    "lon": float(lon[i]),
+                                    "alt": float(z) if math.isfinite(z) else None})
             self.map.set_waypoints(wps)
         except Exception:                            # noqa: BLE001
             log.debug("CMD 航点读取失败", exc_info=True)
@@ -1313,6 +1446,110 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.map.set_battery(v.t, v.v, a.v if a is not None and a.v.size else None)
                 return
         self.map.set_battery([], [])
+
+    def _feed_rc_sticks(self) -> None:
+        """把 RCIN 遥控杆量时间线喂给地图左下角双杆控件。
+
+        自动读取 ``RCMAP_*`` 通道映射与 ``RC{n}_MIN/TRIM/MAX/REVERSED`` 参数；
+        遵循 ArduCopter 极性约定：俯仰通道 PWM 增大（``RC2_MAX``）对应抬头（向后拉杆 → 屏幕下方 -1），
+        因此俯仰默认取反，使杆位与真实摇杆推拉方向一致。
+        """
+        if self.store is None:
+            self.map.set_rc_sticks([], [], [], [], [])
+            return
+        try:
+            params = self.store.params() if hasattr(self.store, "params") else {}
+        except Exception:                            # noqa: BLE001
+            params = {}
+        if not isinstance(params, dict):
+            params = {}
+
+        def _p(name: str, default: float) -> float:
+            raw = params.get(name)
+            if isinstance(raw, (tuple, list)):
+                raw = raw[0] if raw else None
+            if raw is None:
+                return default
+            try:
+                v = float(raw)
+                return v if math.isfinite(v) else default
+            except (TypeError, ValueError):
+                return default
+
+        def _ch(name: str, fallback: int) -> int:
+            c = int(round(_p(name, float(fallback))))
+            return c if 1 <= c <= 16 else fallback
+
+        def _rev(ch: int) -> bool:
+            if f"RC{ch}_REVERSED" in params:
+                return _p(f"RC{ch}_REVERSED", 0.0) != 0.0
+            if f"RC{ch}_REV" in params:
+                return _p(f"RC{ch}_REV", 1.0) < 0.0
+            return False
+
+        ch_r = _ch("RCMAP_ROLL", 1)
+        ch_p = _ch("RCMAP_PITCH", 2)
+        ch_t = _ch("RCMAP_THROTTLE", 3)
+        ch_y = _ch("RCMAP_YAW", 4)
+        uniq_keys = list(dict.fromkeys((
+            f"RCIN.C{ch_r}", f"RCIN.C{ch_p}", f"RCIN.C{ch_t}", f"RCIN.C{ch_y}",
+        )))
+        try:
+            # 不按单通道独立抽稀，避免四路时间轴错位；拿到完整帧后再统一按共享索引限长
+            got = self.store.series_many(uniq_keys, max_points=None)
+        except Exception:                            # noqa: BLE001 缺 RCIN 太正常
+            log.debug("读 RCIN 杆量失败", exc_info=True)
+            self.map.set_rc_sticks([], [], [], [], [])
+            return
+        by_field = {str(getattr(k, "field", "")): v for k, v in got.items()}
+        fields = (f"C{ch_r}", f"C{ch_p}", f"C{ch_t}", f"C{ch_y}")
+        if not all(f in by_field and by_field[f].t.size for f in fields):
+            self.map.set_rc_sticks([], [], [], [], [])
+            return
+        n = min(by_field[f].t.size for f in fields)
+        t = np.asarray(by_field[fields[0]].t[:n], dtype=float)
+        raw_r = np.asarray(by_field[fields[0]].v[:n], dtype=float)
+        raw_p = np.asarray(by_field[fields[1]].v[:n], dtype=float)
+        raw_t = np.asarray(by_field[fields[2]].v[:n], dtype=float)
+        raw_y = np.asarray(by_field[fields[3]].v[:n], dtype=float)
+        if n > 24000:
+            idx = np.linspace(0, n - 1, 24000, dtype=int)
+            t, raw_r, raw_p, raw_t, raw_y = t[idx], raw_r[idx], raw_p[idx], raw_t[idx], raw_y[idx]
+
+        roll = normalize_rc_array(
+            raw_r,
+            rmin=_p(f"RC{ch_r}_MIN", 1000.0),
+            rtrim=_p(f"RC{ch_r}_TRIM", 1500.0),
+            rmax=_p(f"RC{ch_r}_MAX", 2000.0),
+            reversed=_rev(ch_r),
+            centered=True,
+        )
+        pitch = normalize_rc_array(
+            raw_p,
+            rmin=_p(f"RC{ch_p}_MIN", 1000.0),
+            rtrim=_p(f"RC{ch_p}_TRIM", 1500.0),
+            rmax=_p(f"RC{ch_p}_MAX", 2000.0),
+            reversed=not _rev(ch_p),
+            centered=True,
+        )
+        throttle = normalize_rc_array(
+            raw_t,
+            rmin=_p(f"RC{ch_t}_MIN", 1000.0),
+            rtrim=_p(f"RC{ch_t}_TRIM", 1500.0),
+            rmax=_p(f"RC{ch_t}_MAX", 2000.0),
+            reversed=_rev(ch_t),
+            centered=False,
+        )
+        yaw = normalize_rc_array(
+            raw_y,
+            rmin=_p(f"RC{ch_y}_MIN", 1000.0),
+            rtrim=_p(f"RC{ch_y}_TRIM", 1500.0),
+            rmax=_p(f"RC{ch_y}_MAX", 2000.0),
+            reversed=_rev(ch_y),
+            centered=True,
+        )
+        self.map.set_rc_sticks(t, roll, pitch, throttle, yaw,
+                               raw_pwm=(raw_r, raw_p, raw_t, raw_y))
 
     # ---------------- 视图刷新 ----------------
     def _refine_view(self, t0: float, t1: float) -> None:
@@ -1506,6 +1743,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.tabs.indexOf(host) < 0:
                 self.tabs.addTab(host, title)
         self._plugin_widgets = keep
+        self._sync_nav_bar()
         # 注：不回收宿主。宿主按“插件控件对象”缓存，插件停用后再启用往往拿同一个控件重新
         # 注册；此时去删旧宿主很容易把已经交给插件用的控件一并 deleteLater（悬空对象崩
         # 溃）。一个宿主就是一块隐藏的壳，留着比删错便宜。
@@ -1756,6 +1994,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self._alerts = self._compute_alerts()
         self.alert_table.set_alerts(self._alerts)
+        self._update_nav_alert_badge()
         rg = [a.as_dict() for a in self._alerts]
         try:
             t0, t1 = self.timeline.span()
@@ -1818,12 +2057,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self._apply_ui_theme(push_curve=True)
 
     def _refresh_hint_colors(self) -> None:
-        """把少数写死的辅助色按当前外壳底色重算一遗，避免“暗底暗字”。"""
+        """把少数写死的辅助色按当前外壳底色重算一遍，避免“暗底暗字”。"""
         try:
             self.skipped_label.setStyleSheet(
                 f"color:{ui_theme.readable_on(self.skipped_label, '#8a6d1b')};")
         except Exception:                              # noqa: BLE001 提示色算失败不能影响主流程
             log.debug("辅助文字配色重算失败", exc_info=True)
+        self._sync_theme_button()
 
     def _apply_ui_theme(self, push_curve: bool = False) -> None:
         """把界面主题刷到整个应用（内置或插件）。``push_curve`` 时把曲线配色写回设置。
@@ -1858,6 +2098,7 @@ class MainWindow(QtWidgets.QMainWindow):
             try:
                 colors = ui_theme.spec_from_theme(spec)
                 curve = ui_theme.apply_spec(app, colors, spec.curve)
+                ui_theme.apply_window_qss(self, colors)
             except Exception as exc:                   # noqa: BLE001 主题不受支持
                 self._theme_fallback(text, f"主题「{spec.name}」不受支持：{exc}", owner)
                 return False
@@ -1869,7 +2110,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return True
 
         try:
-            curve = ui_theme.apply(app, text, {k: s.get(k) for k in ui_theme.CUSTOM_KEYS})
+            custom_map = {k: s.get(k) for k in ui_theme.CUSTOM_KEYS}
+            curve = ui_theme.apply(app, text, custom_map)
+            ui_theme.apply_window_qss(self, ui_theme.spec_for(text, custom_map))
         except Exception as exc:                       # noqa: BLE001
             log.warning("内置主题应用失败: %s", exc)
             self._theme_fallback(text, f"内置主题应用失败：{exc}")
@@ -1888,8 +2131,9 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             s = get_settings()
             s.set("ui_theme", ui_theme.DEFAULT_THEME)
-            ui_theme.apply(QtWidgets.QApplication.instance(), ui_theme.DEFAULT_THEME,
-                           {k: s.get(k) for k in ui_theme.CUSTOM_KEYS})
+            custom_map = {k: s.get(k) for k in ui_theme.CUSTOM_KEYS}
+            ui_theme.apply(QtWidgets.QApplication.instance(), ui_theme.DEFAULT_THEME, custom_map)
+            ui_theme.apply_window_qss(self, ui_theme.spec_for(ui_theme.DEFAULT_THEME, custom_map))
         except Exception:                              # noqa: BLE001 回退本身失败也要可预测
             log.exception("回退默认主题失败")
         self._refresh_hint_colors()
@@ -2742,6 +2986,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, ev: QtGui.QCloseEvent) -> None:  # noqa: N802
         """收尾：组件自己关（不关 TileStore 会在退出时段错误），后台线程等一下。"""
+        if getattr(self, "_rpc", None) is not None:
+            try:
+                self._rpc.stop()
+            except Exception:
+                log.debug("本地 RPC 停服失败", exc_info=True)
+            self._rpc = None
         try:
             self.log_list._scanner.shutdown()      # 扫描线程不停会在退出时吊死/崩溃
         except Exception:
@@ -3358,6 +3608,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--selftest", action="store_true", help="offscreen 自检：加载首个日志并出 PNG")
     ap.add_argument("--png", default="selftest/app.png")
     ap.add_argument("--preset", default="vibe")
+    ap.add_argument("--rpc-port", type=int, default=None,
+                    help="本地 Agent RPC 监听端口（默认 18427，占用则自动选空闲端口）")
+    ap.add_argument("--no-rpc", action="store_true", help="禁用本地 Agent RPC 端口")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
@@ -3577,6 +3830,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except OSError:
             pass
         return 0 if (ok and ok_map and not smoke_fail) else 1
+    if not args.no_rpc and os.environ.get("APMLOG_NO_RPC", "").strip() not in ("1", "true", "yes"):
+        win.start_rpc(port=args.rpc_port)
     win.show()          # 必须显式 show：否则带日志启动时只有后台进程，窗口不会出现
     if args.logs:
         win.load(args.logs[0])

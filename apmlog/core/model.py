@@ -285,10 +285,12 @@ class TrackResult:
     climb_min: float = float("nan")
     climb_max: float = float("nan")
     note: str = ""
-    #: 多轨迹：唯一键（POS / GPS#0 / GPS#1 / XKF1 / VISP）与勾选栏直接显示的中文名。
+    #: 多轨迹：唯一键（POS / GPS#0 / GPS#1 / XKF1 / VISP / MISSION）与勾选栏直接显示的中文名。
     #: 旧缓存/旧调用点不传就是空串，所以必须放在最后并给默认值。
     key: str = ""
     label: str = ""
+    #: 规划航线（MISSION）附加元数据（航点、参数、AUTO 区间、推算摘要等）；普通传感器轨迹为 None。
+    mission_info: Optional[dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         for name in ("t", "lat", "lon", "alt", "e", "n", "u", "speed", "src"):
@@ -338,6 +340,7 @@ class TrackResult:
             src=self.src[idx], src_names=list(self.src_names), origin=self.origin, home=self.home,
             distance=self.distance, max_speed=self.max_speed,
             climb_min=self.climb_min, climb_max=self.climb_max, note=self.note,
+            key=self.key, label=self.label, mission_info=self.mission_info,
         )
 
 

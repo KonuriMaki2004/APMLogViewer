@@ -378,6 +378,15 @@ class LogStore:
         if not out:                               # index 有但子文件全没 → 退回主轨迹
             primary = self.track()
             out = [] if primary.t.size == 0 else [primary]
+        # 若日志包含 CMD 航点任务，动态按航点与飞控航点参数推算「设定航线 (CMD)」供地图勾选与实机对比
+        if out and not any(tr.key == "MISSION" for tr in out):
+            try:
+                from .mission import build_mission_track
+                m_tr = build_mission_track(self, ref_track=out[0])
+                if m_tr is not None and m_tr.n_points >= 2:
+                    out.append(m_tr)
+            except Exception:                     # noqa: BLE001 航线推算异常不得影响主轨迹展示
+                log.debug("推算设定航线失败", exc_info=True)
         self._tracks = out
         return self._tracks
 
@@ -428,8 +437,11 @@ class LogStore:
             warns.append("无 GNSS 经纬度，轨迹为相对坐标（真实地图不可用）")
         elif kind == "none":
             warns.append("该日志无位置报文")
-        if idx.get("n_bad"):
-            warns.append(f"{idx['n_bad']} 条报文解析异常")
+        if idx.get("n_bad_ts"):
+            warns.append(f"已过滤 {idx['n_bad_ts']} 条时间戳异常损坏帧（防 SD 卡坏块污染时间轴）")
+        n_bad_other = int(idx.get("n_bad") or 0) - int(idx.get("n_bad_ts") or 0)
+        if n_bad_other > 0:
+            warns.append(f"{n_bad_other} 条报文解析异常")
         if idx.get("n_params") == 0:
             warns.append("未解析到 PARM 参数块")
         st = LogStats(

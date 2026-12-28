@@ -53,7 +53,7 @@ from .mapcolors import (SEV_COLORS, TRACK_FALLBACK_COLOR, ramp_color,   # noqa: 
 # 字体助手抽到了 _font（仪表浮层也要用，两边互相 import 会成环），
 # 这里保留同名导出，existing 调用方和测试不受影响。
 from ._font import panel_qss as _panel_qss, ui_font, ui_font_family   # noqa: E402
-from .gauges import GaugePanel                                        # noqa: E402
+from .gauges import GaugePanel, RcSticksWidget                        # noqa: E402
 
 
 #: 本地模式像素/米允许范围。
@@ -501,6 +501,13 @@ class TrackMapWidget(QtWidgets.QWidget):
         self._bat_t = np.empty(0)
         self._bat_v = np.empty(0)
         self._bat_a = np.empty(0)
+        # 遥控杆量时间线（归一化 [-1, +1] 与可选原始 PWM），只用于左下角双杆仪表
+        self._rc_t = np.empty(0)
+        self._rc_roll = np.empty(0)
+        self._rc_pitch = np.empty(0)
+        self._rc_thr = np.empty(0)
+        self._rc_yaw = np.empty(0)
+        self._rc_raw: Optional[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None
         self._last_time = float("nan")
         self.gauges = GaugePanel(self.view.viewport())
         self.gauges.setStyleSheet(_panel_qss("color:#c9d4db; font-size:11px;"))
@@ -508,6 +515,9 @@ class TrackMapWidget(QtWidgets.QWidget):
         self.gauges.lbl_elec.setStyleSheet(_panel_qss("color:#c9d4db; font-size:10px;"))
         self.gauges.collapseToggled.connect(lambda _on: self._reposition_overlays())
         self.gauges.show()
+        # 紧邻高度计右侧的半透明双摇杆浮层（仅在日志含 RCIN 且仪表展开时显示）
+        self.rc_sticks = RcSticksWidget(self.view.viewport(), size=96, gap=8)
+        self.rc_sticks.hide()
 
         # ---------- 右侧轨迹勾选栏（多条轨迹时才出现） ----------
         self._entries: list[_TrackEntry] = []
@@ -841,8 +851,10 @@ class TrackMapWidget(QtWidgets.QWidget):
         for i, tr in enumerate(items):
             key = str(getattr(tr, "key", "") or f"T{i}")
             label = str(getattr(tr, "label", "") or key)
+            is_mis = key.upper() == "MISSION" or bool((getattr(tr, "mission_info", None) or {}).get("is_mission"))
+            color = "#ff4fd8" if is_mis else TRACK_COLORS[i % len(TRACK_COLORS)]
             self._entries.append(_TrackEntry(
-                key=key, label=label, color=TRACK_COLORS[i % len(TRACK_COLORS)],
+                key=key, label=label, color=color,
                 tr=tr, primary=(i == 0),
                 n=int(getattr(tr, "n_points", 0) or 0)))
         self._primary_key = self._entries[0].key
@@ -1031,7 +1043,7 @@ class TrackMapWidget(QtWidgets.QWidget):
         if n == 0:
             self.gauges.set_no_data()
         else:
-            self.gauges.setToolTip("播放或点航迹时，这里的罗盘、姿态球、高度带会跟着走")
+            self.gauges.setToolTip("播放或点航迹时，这里的罗盘、姿态球、高度带、杆量会跟着走")
         self._push_gauge(self._last_time)
         if self._view3d is not None:
             try:
@@ -1137,6 +1149,31 @@ class TrackMapWidget(QtWidgets.QWidget):
             self._bat_a = np.full(n, np.nan)
         self._push_gauge(self._last_time)
 
+    def set_rc_sticks(self, t, roll, pitch, throttle, yaw, raw_pwm=None) -> None:
+        """喂遥控器四通道归一化杆量时间线（范围 [-1, +1]）。
+
+        ``raw_pwm`` 可选传入 ``(roll_pwm, pitch_pwm, thr_pwm, yaw_pwm)`` 用于悬停提示。
+        各通道长度不一致时按最短截断，不插值伪造杆位。
+        """
+        arr = lambda x: np.asarray(x if x is not None else [], dtype=float)   # noqa: E731
+        ts, rs, ps, ths, ys = arr(t), arr(roll), arr(pitch), arr(throttle), arr(yaw)
+        n = min(ts.size, rs.size, ps.size, ths.size, ys.size)
+        self._rc_t = ts[:n]
+        self._rc_roll = rs[:n]
+        self._rc_pitch = ps[:n]
+        self._rc_thr = ths[:n]
+        self._rc_yaw = ys[:n]
+        if raw_pwm is not None and len(raw_pwm) >= 4 and n > 0:
+            raws = [arr(raw_pwm[i]) for i in range(4)]
+            if all(a.size >= n for a in raws):
+                self._rc_raw = (raws[0][:n], raws[1][:n], raws[2][:n], raws[3][:n])
+            else:
+                self._rc_raw = None
+        else:
+            self._rc_raw = None
+        self._reposition_overlays()
+        self._push_gauge(self._last_time)
+
     def set_track_follow(self, follow: bool) -> None:
         """轨迹是否只画到播放指针处。
 
@@ -1239,6 +1276,7 @@ class TrackMapWidget(QtWidgets.QWidget):
             self._push_pose(t)
             self._push_alt(t)
             self._push_batt(t)
+            self._push_rc(t)
         except Exception:                # noqa: BLE001 仪表是锦上添花，不能拖垮地图
             log.debug("仪表更新失败", exc_info=True)
 
@@ -1273,6 +1311,31 @@ class TrackMapWidget(QtWidgets.QWidget):
         v = float(self._bat_v[j]) if j < self._bat_v.size else float("nan")
         a = float(self._bat_a[j]) if j < self._bat_a.size else float("nan")
         self.gauges.set_battery(v, a)
+
+    def _push_rc(self, t: float) -> None:
+        """遥控杆量：取最近采样点（不插值），超过 2s 无数据则清空避免残留旧杆位。"""
+        if not (self._rc_t.size and math.isfinite(t)):
+            self.rc_sticks.clear()
+            return
+        j = int(np.searchsorted(self._rc_t, t))
+        if j >= self._rc_t.size:
+            j = self._rc_t.size - 1
+        elif j > 0 and abs(float(self._rc_t[j - 1]) - float(t)) < abs(float(self._rc_t[j]) - float(t)):
+            j -= 1
+        if abs(float(self._rc_t[j]) - float(t)) > 2.0:
+            self.rc_sticks.clear()
+            return
+        raw = None
+        if self._rc_raw is not None:
+            raw = (float(self._rc_raw[0][j]), float(self._rc_raw[1][j]),
+                   float(self._rc_raw[2][j]), float(self._rc_raw[3][j]))
+        self.rc_sticks.set_sticks(
+            float(self._rc_roll[j]),
+            float(self._rc_pitch[j]),
+            float(self._rc_thr[j]),
+            float(self._rc_yaw[j]),
+            raw_pwm=raw,
+        )
 
     def _push_alt(self, t: float) -> None:
         """高度：有航迹就用航迹的（和地图读数同源），否则用喂进来的气压高度。"""
@@ -1894,7 +1957,9 @@ class TrackMapWidget(QtWidgets.QWidget):
                 continue
             if not self._drawable(e):
                 continue                        # 坐标系不同，强叠会把米当度
-            if self._follow_time and math.isfinite(self._playhead):
+            is_mis = e.key.upper() == "MISSION" or bool((getattr(e.tr, "mission_info", None) or {}).get("is_mission"))
+            # 设定航线是静态参考路径：跟随播放时仍画全线，方便观察实机偏航与前方航段
+            if self._follow_time and math.isfinite(self._playhead) and not is_mis:
                 xs, ys = self._xy_for(e.tr, until=self._playhead)   # 跟随：每帧现算，不用缓存
             else:
                 if e.xy[0].size == 0:
@@ -1904,15 +1969,45 @@ class TrackMapWidget(QtWidgets.QWidget):
                 continue
             d = np.hypot(np.diff(xs), np.diff(ys))
             cuts = np.nonzero(d > self.SEC_BREAK_PX)[0] + 1
+            col = QtGui.QColor(e.color)
             for seg in np.split(np.arange(xs.size), cuts):
                 if seg.size < 2:
                     continue
-                self._emit(self._layer_track2, xs[seg], ys[seg],
-                           QtGui.QColor(e.color), self.TRACK_PX, 9, k)
+                if is_mis:
+                    self._emit_dashed(self._layer_track2, xs[seg], ys[seg],
+                                      col, max(2.2, self.TRACK_PX * 0.9), 9.5, k)
+                else:
+                    self._emit(self._layer_track2, xs[seg], ys[seg],
+                               col, self.TRACK_PX, 9, k)
+            # 设定航线附带航点编号圆点（与航点接收半径提示），便于定位拐点偏差
+            if is_mis and self._mode == MODE_GEODETIC:
+                minfo = getattr(e.tr, "mission_info", None) or {}
+                for wp in minfo.get("waypoints") or []:
+                    wlat, wlon = wp.get("lat"), wp.get("lon")
+                    if wlat is None or wlon is None:
+                        continue
+                    wx, wy = self._scene_of_lonlat(float(wlat), float(wlon))
+                    if not (math.isfinite(wx) and math.isfinite(wy)):
+                        continue
+                    dot = _PluginDot(col, f"WP{wp.get('seq', '')}", radius=3.8)
+                    dot._sync_scale(k)
+                    dot.setPos(wx, wy)
+                    rad_m = float(wp.get("radius_m") or 0.0)
+                    alt_v = wp.get("alt")
+                    tip_bits = [f"WP{wp.get('seq', '')} (CNum={wp.get('cnum', '')})"]
+                    if alt_v is not None and math.isfinite(float(alt_v)):
+                        tip_bits.append(f"相对高 {float(alt_v):.1f} m")
+                    if rad_m > 0:
+                        tip_bits.append(f"接收半径 {rad_m:.1f} m")
+                    if float(wp.get("delay_s") or 0.0) > 0:
+                        tip_bits.append(f"停留 {float(wp['delay_s']):.1f} s")
+                    dot.setToolTip("｜".join(tip_bits))
+                    self._scene.addItem(dot)
+                    self._layer_track2.add(dot)
             # 名称标签贴在当前画到的末端：多条轨迹同屏时一眼看出哪条是哪条
             label = str(e.label or e.key or "")
             if label:
-                b = _Badge(label, QtGui.QColor(e.color))
+                b = _Badge(label, col)
                 b._sync_scale(k)
                 b.setPos(float(xs[-1]), float(ys[-1]))
                 self._scene.addItem(b)
@@ -1935,8 +2030,23 @@ class TrackMapWidget(QtWidgets.QWidget):
     def _pair_tip(d: PairDiff) -> str:
         """一对轨迹的完整口径说明（鼠标悬停看明细）。"""
         head = f"{d.a_label} ↔ {d.b_label}"
+        if getattr(d, "mode", "sync") == "xte":
+            head += "（航线偏航距 XTE）"
         if not d.ok:
             return head + "\n" + (d.reason or "无法比较")
+        if getattr(d, "mode", "sync") == "xte":
+            lines = [
+                head,
+                f"偏航距：均值 {fmt_m(d.mean)}｜中位 {fmt_m(d.median)}｜P95 {fmt_m(d.p95)}｜最大 {fmt_m(d.max)}",
+                f"对比区间：{d.scope or 'AUTO 航段'}（{d.overlap_s:.0f} s，{d.n} 样本，丢弃 {d.dropped}）",
+                f"里程：{d.a_key} {fmt_m(d.length_a)}｜{d.b_key} {fmt_m(d.length_b)}",
+                f"占里程：均值 {fmt_pct(d.pct)}｜P95 {fmt_pct(d.pct_p95)}｜最大 {fmt_pct(d.pct_max)}",
+            ]
+            if d.mission_summary:
+                lines.append(f"航线推算：{d.mission_summary}")
+            if not math.isfinite(d.pct):
+                lines.append(f"对比段里程不足 {MIN_LENGTH_M:.0f} m，百分比不具参考性")
+            return "\n".join(lines)
         lines = [
             head,
             f"均值 {fmt_m(d.mean)}｜中位 {fmt_m(d.median)}｜P95 {fmt_m(d.p95)}｜最大 {fmt_m(d.max)}",
@@ -1982,16 +2092,22 @@ class TrackMapWidget(QtWidgets.QWidget):
 
         rows = []
         for d in diffs[:self.DIFF_MAX_ROWS]:
-            rows.append((f"{d.a_key} ↔ {d.b_key}",
-                         fmt_pct(d.pct) if d.ok else "—", self._pair_tip(d)))
+            if d.ok and getattr(d, "mode", "sync") == "xte":
+                right = f"{fmt_m(d.mean)} ({fmt_pct(d.pct)})" if math.isfinite(d.pct) else fmt_m(d.mean)
+            else:
+                right = fmt_pct(d.pct) if d.ok else "—"
+            rows.append((f"{d.a_key} ↔ {d.b_key}", right, self._pair_tip(d)))
         total = overall(diffs)
         n_ok = sum(1 for d in diffs if d.ok)
+        has_xte = any(getattr(d, "mode", "sync") == "xte" for d in diffs)
         total_row = (f"总体（{n_ok} 对）" if len(diffs) > 1 else "总体",
                      fmt_pct(total.pct),
-                     "全部可比轨迹对按里程加权：Σ均值偏差 ÷ Σ平均里程\n"
-                     f"Σ均值偏差 {fmt_m(total.mean_sum)}｜Σ平均里程 {fmt_m(total.length_sum)}\n"
+                     "全部可比轨迹对按里程加权：Σ均值偏差 ÷ Σ基准里程\n"
+                     f"Σ均值偏差 {fmt_m(total.mean_sum)}｜Σ基准里程 {fmt_m(total.length_sum)}\n"
                      f"参与 {n_ok}/{len(diffs)} 对（不可比的已跳过）")
-        bits = [f"已选 {len(chosen)} 条 → {len(diffs)} 对；基准=各对重叠段平均里程。"]
+        bits = [f"已选 {len(chosen)} 条 → {len(diffs)} 对；基准=各对对比段里程。"]
+        if has_xte:
+            bits.append("MISSION 对为实机 AUTO 段到设定航线最近水平偏航距（XTE）。")
         if len(diffs) > self.DIFF_MAX_ROWS:
             bits.append(f"只列前 {self.DIFF_MAX_ROWS} 对，总体含全部。")
         if any(d.ok and d.frame == "local" for d in diffs):
@@ -2003,8 +2119,13 @@ class TrackMapWidget(QtWidgets.QWidget):
         self._reposition_overlays()
 
     def _update_legend(self) -> None:
-        specs = [(e.key, e.label, e.color, e.n, e.primary, self._drawable(e))
-                 for e in self._entries]
+        specs = []
+        for e in self._entries:
+            tip = ""
+            minfo = getattr(e.tr, "mission_info", None)
+            if isinstance(minfo, dict) and minfo.get("summary"):
+                tip = f"由航点位置与航点参数推算：{minfo['summary']}"
+            specs.append((e.key, e.label, e.color, e.n, e.primary, self._drawable(e), tip))
         self.legend.set_tracks(specs)
         many = len(self._entries) > 1
         # 本地模式（纯视觉日志）同样要给勾选栏：多条 ENU 轨迹叠在一起对比才有意义
@@ -2103,6 +2224,34 @@ class TrackMapWidget(QtWidgets.QWidget):
             return []
         parts = np.split(idx, np.nonzero(np.diff(idx) != 1)[0] + 1)
         return [p for p in parts if p.size >= 2]
+
+    def _emit_dashed(self, layer, xs: np.ndarray, ys: np.ndarray, color: QtGui.QColor,
+                     base_px: float, z: float, k: float) -> None:
+        """虚线参考折线（用于设定航线 MISSION，便于与实机实线区分）。"""
+        if xs.size < 2:
+            return
+        kk = max(float(k), 1e-9)
+        keep = self._thin_mask(xs, ys, self.THIN_PX / kk)
+        xk, yk = xs[keep], ys[keep]
+        if xk.size < 2:
+            return
+        pen = QtGui.QPen(color, float(base_px) / kk)
+        pen.setStyle(QtCore.Qt.PenStyle.DashLine)
+        pen.setCapStyle(QtCore.Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+        n_seg = xk.size - 1
+        for a in range(0, n_seg, self.CHUNK_SEGMENTS):
+            b = min(a + self.CHUNK_SEGMENTS, n_seg)
+            path = QtGui.QPainterPath()
+            path.moveTo(float(xk[a]), float(yk[a]))
+            for x, y in zip(xk[a + 1:b + 1].tolist(), yk[a + 1:b + 1].tolist()):
+                path.lineTo(x, y)
+            it = self._scene.addPath(path)
+            it.setPen(pen)
+            it.setZValue(z)
+            it._base_px = float(base_px)          # type: ignore[attr-defined]
+            layer.add(it)
+        self._built_k = kk
 
     def _emit(self, layer, xs: np.ndarray, ys: np.ndarray, color: QtGui.QColor,
               base_px: float, z: float, k: float) -> None:
@@ -2381,8 +2530,10 @@ class TrackMapWidget(QtWidgets.QWidget):
         """
         k = self._k() or 1.0
         self._cursor._sync_scale(k)
-        for it in (*self._layer_badge.items, *self._layer_event.items):
-            it._sync_scale(k)
+        for it in (*self._layer_badge.items, *self._layer_event.items,
+                   *self._layer_track2.items, *self._layer_plugin.items):
+            if isinstance(it, _ScreenItem):
+                it._sync_scale(k)
 
     # ================================================================ 覆盖层/状态
     def _reposition_overlays(self) -> None:
@@ -2398,6 +2549,20 @@ class TrackMapWidget(QtWidgets.QWidget):
         self.gauges.move(self.GAUGE_MARGIN, max(0, vp.height() - gh - self.GAUGE_MARGIN))
         self.gauges.resize(gw, gh)
         self.gauges.raise_()
+        if hasattr(self, "rc_sticks"):
+            want_rc = (self.gauges.isVisible() and not self.gauges.collapsed()
+                       and self._rc_t.size > 0)
+            self.rc_sticks.setVisible(want_rc)
+            if want_rc:
+                sw, sh = self.rc_sticks.width(), self.rc_sticks.height()
+                sx = self.gauges.x() + self.gauges.width() + 8
+                sy = max(0, vp.height() - sh - self.GAUGE_MARGIN)
+                # 视口过窄时自动移至仪表上方，绝不压住右下角版权条
+                if sx + sw > self._attr.x() - 8:
+                    sx = self.GAUGE_MARGIN
+                    sy = max(0, self.gauges.y() - sh - 8)
+                self.rc_sticks.move(sx, sy)
+                self.rc_sticks.raise_()
         if hasattr(self, "legend"):
             self.legend.adjustSize()
             lw, lh = self.legend.sizeHint().width(), self.legend.sizeHint().height()
@@ -2410,13 +2575,14 @@ class TrackMapWidget(QtWidgets.QWidget):
             self.diff.adjustSize()
             dw = max(self.diff.sizeHint().width(),
                      self.legend.width() if self.legend.isVisible() else 0)
-            dh = self.diff.sizeHint().height()
+            dw = min(dw, max(160, vp.width() - 2 * self.LEGEND_MARGIN))
+            hfw = self.diff.heightForWidth(dw) if self.diff.hasHeightForWidth() else -1
+            dh = max(self.diff.sizeHint().height(), hfw)
             top = (self.legend.y() + self.legend.height() + 6
                    if self.legend.isVisible() else self.LEGEND_MARGIN)
             dh = min(dh, max(40, vp.height() - top - 8))
             if top + dh > vp.height() - 8:
                 top = max(self.LEGEND_MARGIN, vp.height() - dh - 8)
-            dw = min(dw, max(160, vp.width() - 2 * self.LEGEND_MARGIN))
             self.diff.move(max(0, vp.width() - dw - self.LEGEND_MARGIN), top)
             self.diff.resize(dw, dh)
             self.diff.raise_()

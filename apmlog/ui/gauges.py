@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""apmlog.ui.gauges —— 地图左下角的飞行仪表浮层：航向罗盘 + 姿态球。
+"""apmlog.ui.gauges —— 地图左下角的飞行仪表浮层：航向罗盘 + 姿态球 + 高度带 + 杆量。
 
 设计约束（都是踩过的坑）：
 * 仪表盘面**固定深色**，像真实航电一样；盘上的字一律用 theme.readable() 按盘面
@@ -25,6 +25,85 @@ GROUND = "#8a5a2b"
 LADDER = "#e8eef2"
 NOSE_RED = "#e03131"
 INK_DIM = "#9fb0bd"
+STICK_PAD = QtGui.QColor(42, 48, 56, 168)
+STICK_PAD_EDGE = QtGui.QColor(255, 255, 255, 52)
+
+
+def normalize_rc_axis(
+    pwm: float,
+    rmin: float = 1000.0,
+    rtrim: float = 1500.0,
+    rmax: float = 2000.0,
+    *,
+    reversed: bool = False,
+    centered: bool = True,
+) -> float:
+    """将单路遥控器 PWM 归一化到 ``[-1.0, +1.0]``。
+
+    * ``centered=True``（横滚/俯仰/偏航）：以 ``rtrim`` 为 0，支持上下不对称行程。
+    * ``centered=False``（油门）：``rmin`` 映射为 -1.0（杆底），``rmax`` 映射为 +1.0（杆顶）。
+    * ``pwm <= 100`` 或非有限值视为无信号（接收机未连接/帧占位 0），返回 ``nan``。
+    * ``reversed=True`` 时对归一化结果取反。
+    """
+    try:
+        v = float(pwm)
+    except (TypeError, ValueError):
+        return float("nan")
+    if not math.isfinite(v) or v <= 100.0:
+        return float("nan")
+    lo = float(rmin) if math.isfinite(float(rmin)) else 1000.0
+    hi = float(rmax) if math.isfinite(float(rmax)) else 2000.0
+    if hi <= lo:
+        lo, hi = 1000.0, 2000.0
+    if centered:
+        mid = float(rtrim) if math.isfinite(float(rtrim)) else 0.5 * (lo + hi)
+        if not (lo < mid < hi):
+            mid = 0.5 * (lo + hi)
+        if v >= mid:
+            norm = (v - mid) / max(hi - mid, 1.0)
+        else:
+            norm = (v - mid) / max(mid - lo, 1.0)
+    else:
+        norm = 2.0 * (v - lo) / max(hi - lo, 1.0) - 1.0
+    if reversed:
+        norm = -norm
+    return max(-1.0, min(1.0, norm))
+
+
+def normalize_rc_array(
+    pwm_arr,
+    rmin: float = 1000.0,
+    rtrim: float = 1500.0,
+    rmax: float = 2000.0,
+    *,
+    reversed: bool = False,
+    centered: bool = True,
+):
+    """矢量版 :func:`normalize_rc_axis`，用于批量归一化整条 RCIN 通道。"""
+    import numpy as np
+
+    arr = np.asarray(pwm_arr, dtype=float)
+    out = np.full(arr.shape, np.nan, dtype=float)
+    valid = np.isfinite(arr) & (arr > 100.0)
+    if not np.any(valid):
+        return out
+    lo = float(rmin) if math.isfinite(float(rmin)) else 1000.0
+    hi = float(rmax) if math.isfinite(float(rmax)) else 2000.0
+    if hi <= lo:
+        lo, hi = 1000.0, 2000.0
+    v = arr[valid]
+    if centered:
+        mid = float(rtrim) if math.isfinite(float(rtrim)) else 0.5 * (lo + hi)
+        if not (lo < mid < hi):
+            mid = 0.5 * (lo + hi)
+        norm = np.where(v >= mid, (v - mid) / max(hi - mid, 1.0),
+                        (v - mid) / max(mid - lo, 1.0))
+    else:
+        norm = 2.0 * (v - lo) / max(hi - lo, 1.0) - 1.0
+    if reversed:
+        norm = -norm
+    out[valid] = np.clip(norm, -1.0, 1.0)
+    return out
 
 
 def _fmt_deg(v: float, digits: int = 0) -> str:
@@ -377,6 +456,217 @@ class AltitudeTape(QtWidgets.QWidget):
 
 
 # --------------------------------------------------------------------------- #
+def _same_val(a: float, b: float) -> bool:
+    return (math.isnan(a) and math.isnan(b)) or a == b
+
+
+def _clamp_axis(v: float) -> float:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return float("nan")
+    if not math.isfinite(f):
+        return float("nan")
+    return max(-1.0, min(1.0, f))
+
+
+class RcSticksWidget(QtWidgets.QWidget):
+    """遥控器双摇杆实时显示：左右两个半透明圆角方框 + 白色虚线十字 + 双环杆位指示点。
+
+    默认美国手（Mode 2）：左杆 = 偏航(X) / 油门(Y)，右杆 = 横滚(X) / 俯仰(Y)。
+    右键菜单可切换日本手（Mode 1：左杆 = 偏航/俯仰，右杆 = 横滚/油门）。
+    """
+
+    modeChanged = QtCore.Signal(int)
+
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None,
+                 size: int = 96, gap: int = 8, mode: int = 2) -> None:
+        super().__init__(parent)
+        self._size = int(size)
+        self._gap = int(gap)
+        self._mode = 1 if int(mode) == 1 else 2
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setFixedSize(self._size * 2 + self._gap, self._size)
+        self._roll = float("nan")
+        self._pitch = float("nan")
+        self._throttle = float("nan")
+        self._yaw = float("nan")
+        self._raw_pwm: Optional[tuple[float, float, float, float]] = None
+        self.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._show_menu)
+        self._refresh_tooltip()
+
+    # ---------------- 数据 ----------------
+    def set_sticks(
+        self,
+        roll: float,
+        pitch: float,
+        throttle: float,
+        yaw: float,
+        raw_pwm: Optional[tuple[float, float, float, float]] = None,
+    ) -> None:
+        r = _clamp_axis(roll)
+        pi = _clamp_axis(pitch)
+        th = _clamp_axis(throttle)
+        ya = _clamp_axis(yaw)
+        raw = None
+        if raw_pwm is not None and len(raw_pwm) >= 4:
+            raw = tuple(float(x) if x is not None and math.isfinite(float(x)) else float("nan")
+                        for x in raw_pwm[:4])
+        if (_same_val(r, self._roll) and _same_val(pi, self._pitch)
+                and _same_val(th, self._throttle) and _same_val(ya, self._yaw)
+                and ((raw is None and self._raw_pwm is None)
+                     or (raw is not None and self._raw_pwm is not None
+                         and all(_same_val(a, b) for a, b in zip(raw, self._raw_pwm))))):
+            return
+        self._roll, self._pitch, self._throttle, self._yaw = r, pi, th, ya
+        self._raw_pwm = raw
+        self._refresh_tooltip()
+        self.update()
+
+    def values(self) -> tuple[float, float, float, float]:
+        """返回 ``(roll, pitch, throttle, yaw)``（归一化 ``[-1, +1]``）。"""
+        return self._roll, self._pitch, self._throttle, self._yaw
+
+    def stick_coords(self) -> tuple[tuple[float, float], tuple[float, float]]:
+        """按当前手型返回 ``((left_x, left_y), (right_x, right_y))``。"""
+        if self._mode == 1:
+            return (self._yaw, self._pitch), (self._roll, self._throttle)
+        return (self._yaw, self._throttle), (self._roll, self._pitch)
+
+    def has_data(self) -> bool:
+        return any(math.isfinite(v) for v in (self._roll, self._pitch, self._throttle, self._yaw))
+
+    def clear(self) -> None:
+        self.set_sticks(float("nan"), float("nan"), float("nan"), float("nan"), None)
+
+    def mode(self) -> int:
+        return self._mode
+
+    def set_mode(self, mode: int) -> None:
+        m = 1 if int(mode) == 1 else 2
+        if m == self._mode:
+            return
+        self._mode = m
+        self._refresh_tooltip()
+        self.update()
+        self.modeChanged.emit(self._mode)
+
+    def _show_menu(self, pos: QtCore.QPoint) -> None:
+        menu = QtWidgets.QMenu(self)
+        act2 = menu.addAction("美国手 (Mode 2：左油门/偏航，右俯仰/横滚)")
+        act2.setCheckable(True)
+        act2.setChecked(self._mode == 2)
+        act1 = menu.addAction("日本手 (Mode 1：左俯仰/偏航，右油门/横滚)")
+        act1.setCheckable(True)
+        act1.setChecked(self._mode == 1)
+        picked = menu.exec(self.mapToGlobal(pos))
+        if picked is act2:
+            self.set_mode(2)
+        elif picked is act1:
+            self.set_mode(1)
+
+    def _refresh_tooltip(self) -> None:
+        mode_txt = "美国手 Mode 2" if self._mode == 2 else "日本手 Mode 1"
+        if not self.has_data():
+            self.setToolTip(f"遥控杆量（{mode_txt}，右键切换手型）\n当前无 RCIN 杆量数据")
+            return
+
+        def _fmt_pct(v: float, *, thr: bool = False) -> str:
+            if not math.isfinite(v):
+                return "—"
+            if thr:
+                return f"{(v + 1.0) * 50.0:.0f}%"
+            return f"{v * 100.0:+.0f}%"
+
+        def _fmt_pwm(idx: int) -> str:
+            if self._raw_pwm is None:
+                return ""
+            pv = self._raw_pwm[idx]
+            return f" ({pv:.0f})" if math.isfinite(pv) else ""
+
+        # raw_pwm 顺序约定：(roll, pitch, throttle, yaw)
+        r_s = f"横滚 {_fmt_pct(self._roll)}{_fmt_pwm(0)}"
+        p_s = f"俯仰 {_fmt_pct(self._pitch)}{_fmt_pwm(1)}"
+        t_s = f"油门 {_fmt_pct(self._throttle, thr=True)}{_fmt_pwm(2)}"
+        y_s = f"偏航 {_fmt_pct(self._yaw)}{_fmt_pwm(3)}"
+        if self._mode == 2:
+            left_s, right_s = f"{t_s} · {y_s}", f"{p_s} · {r_s}"
+        else:
+            left_s, right_s = f"{p_s} · {y_s}", f"{t_s} · {r_s}"
+        self.setToolTip(f"遥控杆量（{mode_txt}，右键切换手型）\n左杆：{left_s}\n右杆：{right_s}")
+
+    # ---------------- 绘制 ----------------
+    def _draw_pad(self, p: QtGui.QPainter, rect: QtCore.QRectF,
+                  x: float, y: float, active: bool) -> None:
+        p.setPen(QtGui.QPen(STICK_PAD_EDGE, 1.0))
+        p.setBrush(QtGui.QBrush(STICK_PAD))
+        p.drawRoundedRect(rect, 6.0, 6.0)
+
+        cx, cy = rect.center().x(), rect.center().y()
+        half = min(rect.width(), rect.height()) / 2.0
+
+        # 对称白色虚线十字：四条臂各 3 段等距短线（与参考样式一致）
+        dash_alpha = 228 if active else 80
+        dash_pen = QtGui.QPen(QtGui.QColor(255, 255, 255, dash_alpha), 1.65)
+        dash_pen.setCapStyle(QtCore.Qt.PenCapStyle.FlatCap)
+        p.setPen(dash_pen)
+        edge_pad = 2.0
+        span = max(8.0, half - edge_pad - 7.5)
+        n_dash = 3
+        dash_len = span * 0.24
+        gap_len = (span - n_dash * dash_len) / max(n_dash - 1, 1)
+        for i in range(n_dash):
+            d0 = edge_pad + i * (dash_len + gap_len)
+            d1 = d0 + dash_len
+            # 上 / 下 / 左 / 右四条臂由外向内对称绘制
+            p.drawLine(QtCore.QPointF(cx, rect.top() + d0), QtCore.QPointF(cx, rect.top() + d1))
+            p.drawLine(QtCore.QPointF(cx, rect.bottom() - d0), QtCore.QPointF(cx, rect.bottom() - d1))
+            p.drawLine(QtCore.QPointF(rect.left() + d0, cy), QtCore.QPointF(rect.left() + d1, cy))
+            p.drawLine(QtCore.QPointF(rect.right() - d0, cy), QtCore.QPointF(rect.right() - d1, cy))
+
+        if not active:
+            return
+
+        # 摇杆指示点：双层白色同心圆环 + 柔和暗晕（亮色卫星底图/虚线重叠处也清晰）
+        sx = x if math.isfinite(x) else 0.0
+        sy = y if math.isfinite(y) else 0.0
+        outer_r = max(5.8, half * 0.165)
+        inner_r = max(2.4, outer_r * 0.43)
+        travel = max(4.0, half - outer_r - 4.0)
+        pt = QtCore.QPointF(cx + sx * travel, cy - sy * travel)
+
+        p.setPen(QtCore.Qt.PenStyle.NoPen)
+        p.setBrush(QtGui.QBrush(QtGui.QColor(18, 23, 29, 130)))
+        p.drawEllipse(pt, outer_r + 1.8, outer_r + 1.8)
+
+        p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        p.setPen(QtGui.QPen(QtGui.QColor("#ffffff"), 2.5))
+        p.drawEllipse(pt, outer_r, outer_r)
+
+        p.setPen(QtGui.QPen(QtGui.QColor("#ffffff"), 1.6))
+        p.drawEllipse(pt, inner_r, inner_r)
+
+    def paintEvent(self, ev: QtGui.QPaintEvent) -> None:      # noqa: N802
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        s = float(self._size)
+        r_left = QtCore.QRectF(0.5, 0.5, s - 1.0, s - 1.0)
+        r_right = QtCore.QRectF(s + float(self._gap) + 0.5, 0.5, s - 1.0, s - 1.0)
+        (lx, ly), (rx, ry) = self.stick_coords()
+        has_left = math.isfinite(lx) or math.isfinite(ly)
+        has_right = math.isfinite(rx) or math.isfinite(ry)
+        self._draw_pad(p, r_left, lx, ly, has_left)
+        self._draw_pad(p, r_right, rx, ry, has_right)
+        if not (has_left or has_right):
+            p.setFont(ui_font(7.5))
+            p.setPen(QtGui.QPen(QtGui.QColor(INK_DIM), 1.0))
+            p.drawText(r_left, QtCore.Qt.AlignmentFlag.AlignCenter, "无\n杆量")
+            p.drawText(r_right, QtCore.Qt.AlignmentFlag.AlignCenter, "无\n杆量")
+        p.end()
+
+
+# --------------------------------------------------------------------------- #
 class GaugePanel(QtWidgets.QWidget):
     """罗盘 + 姿态球 + 高度带，浮在地图左下角。"""
 
@@ -535,5 +825,6 @@ class GaugePanel(QtWidgets.QWidget):
                             max(self.compass.height(), 40) + 30 + extra)
 
 
-__all__ = ["CompassDial", "AttitudeDial", "AltitudeTape", "GaugePanel",
+__all__ = ["CompassDial", "AttitudeDial", "AltitudeTape", "RcSticksWidget", "GaugePanel",
+           "normalize_rc_axis", "normalize_rc_array",
            "wrap_deg", "alt_step", "FACE", "SKY", "GROUND"]

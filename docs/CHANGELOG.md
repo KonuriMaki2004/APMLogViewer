@@ -811,3 +811,37 @@ QT_QPA_PLATFORM=offscreen .venv/Scripts/python.exe -m pytest tests -q
 | `APMLogViewer-0.1.4-win64.zip` | 65,312,920 B | `7a6e4645e73ba335e52214f3e4ab04d0b21f39aa659623b1b935cae38119526d` |
 
 > Ubuntu 0.1.4（`.deb` / `.tar.gz`）与 macOS 0.1.4 待环境就绪后补发。
+
+---
+
+## 18. 0.1.5（2026-12-28）
+
+### 18.1 新增与重构
+
+- **现代桌面 GUI 重构与微动效**（`apmlog/ui/motion.py`、`apmlog/ui/theme.py`、`apmlog/ui/loading.py`、`apmlog/ui/trackdiffpanel.py`、`apmlog/app.py`）：
+  - 统一浅色/深色设计令牌与主窗级 QSS，顶栏重构为简洁命令栏 + 居中分段滑动胶囊导航栏（`SegmentedNavBar`，带告警计数徽标与一键日/夜主题切换）；
+  - 新增平滑折叠侧边栏（`CollapsibleSidebar`，`Ctrl+B`）、60fps 矢量弧形加载环、3D 预设视角 `OutCubic` 平滑飞移，并修复多行页脚下「轨迹差异」浮层高度裁切。
+- **地图左下角实时双摇杆杆量显示**（`apmlog/ui/gauges.py`、`apmlog/ui/trackmap.py`、`apmlog/app.py`）：
+  - 新增 `RcSticksWidget` 悬浮在 2D 地图左下角高度计右侧（半透明磨砂圆角方框 + 对称白色虚线十字 + 双层白色同心圆环），随回放指针实时同步 `RCIN` 四通道杆量；
+  - 自动读取 `RCMAP_*` 映射与 `RC{n}_MIN/TRIM/MAX/REVERSED`（兼容旧版 `RC{n}_REV`）参数并遵循 ArduCopter 俯仰推拉极性；支持右键切换美国手（Mode 2）/ 日本手（Mode 1）、悬停显示百分比与原始 PWM、折叠同步隐藏及窄视口自动避让版权条。
+- **设定航线（CMD）推算与实机偏航对比**（`apmlog/core/mission.py`、`apmlog/core/model.py`、`apmlog/core/store.py`、`apmlog/core/trackdiff.py`、`apmlog/ui/tracklegend.py`）：
+  - 从日志 `CMD` 航点及 `WPNAV_*`/`WP_*` 拐弯半径参数推算 `AC_WPNav` 圆角/样条/循环航线，作为 **`设定航线 (CMD)`** 加入地图右上角「轨迹」勾选栏；
+  - 勾选实机轨迹与 `设定航线 (CMD)` 时，「轨迹差异」面板自动按 `AUTO` 航段计算水平偏航距（Cross-Track Error, XTE）。
+- **CLI 与本机实时 GUI RPC 接口**（`apmlog/rpc.py`、`apmlog/cli.py`、`run_cli.py`、`packaging/apmlog.cmd`、`packaging/apmlogviewer.spec`）：
+  - 新增同目录共享 `_internal` 的同步控制台可执行文件 `apmlog-cli.exe` / `apmlog.cmd`，支持离线分析（`scan/stats/params/channels/series/events/alerts/track`）、外部插件无头导出（`plugin list/export`）及本机回环 HTTP/JSON RPC（`127.0.0.1:18427`，会话随机 Bearer Token 鉴权）实时操控运行中的桌面窗口。
+- **3D 地形全貌扩展**（`apmlog/ui/trackmap3d.py`）：
+  - 扩展 3D 地形与卫星底图覆盖范围，不再只显示轨迹周边小方块，可直观查看完整地形全貌。
+- **SD 卡损坏 `TimeUS` 解析防护**（`apmlog/core/reader.py`、`apmlog/core/store.py`）：
+  - 缓存模式升级至 `SCHEMA_VERSION = 5`，引入物理时间戳边界校验与 3 帧跳变/重启确认，过滤 SD 卡坏块导致的畸变 `TimeUS` 帧，防止日志时长异常拉长。
+
+### 18.2 版本与验证
+
+- 版本号更新至 **0.1.5**（`apmlog/__init__.py`、`packaging/installer.iss`、`README.md` 同步）。
+- 单元测试：新增 `test_rc_sticks.py`、`test_mission_compare.py`、`test_reader_timeguard.py`、`test_rpc_cli.py`；仪表与杆量专项 **82 passed**，核心回归全部通过，全量测试 **1109+ passed**。
+
+### 18.3 产物（Windows x64）
+
+| 文件 | 大小 | sha256 |
+| --- | --- | --- |
+| `APMLogViewer-0.1.5-win64-setup.exe` | 53,978,657 B | `1816474819b23204a02a81d6050427f25e1ed421d77fedb643b1a9df9b317642` |
+| `APMLogViewer-0.1.5-win64.zip` | 74,138,497 B | `778b8730ac97d7eefb3bca1286b263c0e4cfeb75ad2bd1ea083bb4df41e384fe` |

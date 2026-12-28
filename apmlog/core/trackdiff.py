@@ -136,14 +136,181 @@ class PairDiff:
     pct: float = math.nan       # 均值偏差 ÷ 平均里程 × 100
     pct_p95: float = math.nan
     pct_max: float = math.nan
+    mode: str = "sync"          # "sync"（同刻对比）或 "xte"（实机到设定航线最近垂直偏航距）
+    scope: str = ""             # 对比区间说明（如 "AUTO 航段" / "全程（无 AUTO 段）"）
+    mission_summary: str = ""   # 航线推算参数摘要
 
     @property
     def overlap_s(self) -> float:
         return self.t1 - self.t0 if math.isfinite(self.t0) and math.isfinite(self.t1) else math.nan
 
 
+def _is_mission(tr: object) -> bool:
+    if str(getattr(tr, "key", "") or "").upper() == "MISSION":
+        return True
+    info = getattr(tr, "mission_info", None)
+    return bool(isinstance(info, dict) and info.get("is_mission"))
+
+
+def _point_to_polyline_dist(
+    px: np.ndarray,
+    py: np.ndarray,
+    mx: np.ndarray,
+    my: np.ndarray,
+    *,
+    chunk: int = 2048,
+) -> np.ndarray:
+    """向量化计算每个实机点 (px, py) 到设定航线折线 (mx, my) 的最短水平欧氏距离。"""
+    ax = mx[:-1]
+    ay = my[:-1]
+    dx = mx[1:] - ax
+    dy = my[1:] - ay
+    l2 = dx * dx + dy * dy
+    keep = np.isfinite(ax) & np.isfinite(ay) & np.isfinite(dx) & np.isfinite(dy) & (l2 > 1e-12)
+    if not keep.any():
+        return np.full(px.size, math.nan, dtype=np.float64)
+    ax, ay, dx, dy, l2 = ax[keep], ay[keep], dx[keep], dy[keep], l2[keep]
+
+    out = np.empty(px.size, dtype=np.float64)
+    for s0 in range(0, px.size, chunk):
+        s1 = min(px.size, s0 + chunk)
+        qx = px[s0:s1, None]
+        qy = py[s0:s1, None]
+        u = ((qx - ax[None, :]) * dx[None, :] + (qy - ay[None, :]) * dy[None, :]) / l2[None, :]
+        u = np.clip(u, 0.0, 1.0)
+        cx = ax[None, :] + u * dx[None, :]
+        cy = ay[None, :] + u * dy[None, :]
+        d2 = (qx - cx) ** 2 + (qy - cy) ** 2
+        out[s0:s1] = np.sqrt(np.min(d2, axis=1))
+    return out
+
+
+def _compare_with_mission(a: object, b: object) -> PairDiff:
+    """实机轨迹 ↔ 设定航线（Cross-Track Error，点到设定航线折线的最短水平偏航距）。"""
+    ka, la = _keys(a)
+    kb, lb = _keys(b)
+    head = dict(a_key=ka, b_key=kb, a_label=la or ka, b_label=lb or kb, mode="xte")
+
+    a_is_m = _is_mission(a)
+    b_is_m = _is_mission(b)
+    if a_is_m and b_is_m:
+        return PairDiff(**head, reason="两条均为设定航线，无需对比")
+    mission_tr, real_tr = (a, b) if a_is_m else (b, a)
+    info = getattr(mission_tr, "mission_info", None) or {}
+    summary = str(info.get("summary") or "")
+
+    kinds = {_kind(real_tr), _kind(mission_tr)}
+    if "none" in kinds:
+        return PairDiff(**head, mission_summary=summary, reason="该轨迹没有有效位置点")
+    if len(kinds) > 1:
+        return PairDiff(**head, mission_summary=summary,
+                        reason="坐标系不同：设定航线为经纬度、实机轨迹只有本地米数")
+    frame = "geodetic" if kinds == {"geodetic"} else "local"
+    org = _origin((mission_tr, real_tr)) if frame == "geodetic" else None
+    if frame == "geodetic" and org is None:
+        return PairDiff(**head, mission_summary=summary, reason="没有有效经纬度")
+    lat0, lon0 = org if org is not None else (0.0, 0.0)
+
+    pm = _plane(mission_tr, lat0, lon0)
+    pr = _plane(real_tr, lat0, lon0)
+    if pm is None or pr is None or pm[0].size < 2 or pr[0].size < 2:
+        return PairDiff(**head, frame=frame, mission_summary=summary, reason="有效位置点不足")
+
+    _tm, mx, my = pm
+    tr_t, rx, ry = pr
+
+    # 优先限定在 AUTO 航线段（排除起降、手动悬停、RTL 返航等非任务段）
+    auto_iv = info.get("auto_intervals") or []
+    mask = np.zeros(tr_t.size, dtype=bool)
+    scope = "全程（无 AUTO 段）"
+    overlap_s = float(tr_t[-1] - tr_t[0])
+    if auto_iv:
+        for seg in auto_iv:
+            if isinstance(seg, (tuple, list)) and len(seg) >= 2:
+                s0, s1 = float(seg[0]), float(seg[1])
+                if math.isfinite(s0) and math.isfinite(s1) and s1 > s0:
+                    mask |= (tr_t >= s0) & (tr_t <= s1)
+        if int(np.count_nonzero(mask)) >= MIN_SAMPLES:
+            scope = "AUTO 航段"
+            overlap_s = sum(max(0.0, float(s[1]) - float(s[0])) for s in auto_iv if len(s) >= 2)
+        else:
+            mask[:] = True
+    else:
+        mask[:] = True
+
+    rt, rxs, rys = tr_t[mask], rx[mask], ry[mask]
+    if rt.size < MIN_SAMPLES:
+        return PairDiff(**head, frame=frame, scope=scope, mission_summary=summary,
+                        reason=f"有效对比样本不足（{rt.size} 点）")
+
+    # 剔除单步 >200 m/s 的位置跳变点
+    if rt.size >= 2:
+        dt = np.diff(rt)
+        step = np.hypot(np.diff(rxs), np.diff(rys))
+        jump = (dt > 0) & (step / np.maximum(dt, 1e-9) > MAX_STEP_MPS)
+        good_pt = np.ones(rt.size, dtype=bool)
+        good_pt[1:][jump] = False
+        dropped = int(np.count_nonzero(~good_pt))
+        # 仅统计相邻点均在同一段内的有效里程（跳过不同 AUTO 段之间的空档）
+        seg_ok = (dt > 0) & (dt <= MAX_GAP_S) & (~jump)
+        len_real = float(step[seg_ok].sum())
+        rt, rxs, rys = rt[good_pt], rxs[good_pt], rys[good_pt]
+    else:
+        dropped = 0
+        len_real = 0.0
+
+    if rt.size < MIN_SAMPLES:
+        return PairDiff(**head, frame=frame, scope=scope, dropped=dropped,
+                        mission_summary=summary, reason="剔除跳变后可用样本不足")
+
+    d = _point_to_polyline_dist(rxs, rys, mx, my)
+    d = d[np.isfinite(d)]
+    if d.size == 0:
+        return PairDiff(**head, frame=frame, scope=scope, dropped=dropped,
+                        mission_summary=summary, reason="设定航线线段长度无效")
+
+    planned_dist = float(info.get("planned_distance_m") or getattr(mission_tr, "distance", math.nan))
+    if not math.isfinite(planned_dist) or planned_dist <= 0.0:
+        planned_dist = float(np.hypot(np.diff(mx), np.diff(my)).sum())
+
+    mean = float(d.mean())
+    p95 = float(np.percentile(d, 95))
+    dmax = float(d.max())
+    # 归一化基准取实机对比段里程（避免只飞了一半航线或提前 RTL 导致分母失真）
+    base_len = len_real if len_real >= MIN_LENGTH_M else (planned_dist if planned_dist >= MIN_LENGTH_M else math.nan)
+    if math.isfinite(base_len) and base_len >= MIN_LENGTH_M:
+        pct, pct95, pctmax = (mean / base_len * 100.0, p95 / base_len * 100.0, dmax / base_len * 100.0)
+    else:
+        pct = pct95 = pctmax = math.nan
+
+    len_a, len_b = (planned_dist, len_real) if a_is_m else (len_real, planned_dist)
+    return PairDiff(
+        **head,
+        ok=True,
+        frame=frame,
+        n=int(d.size),
+        dropped=dropped,
+        t0=float(rt[0]),
+        t1=float(rt[0] + overlap_s),
+        mean=mean,
+        median=float(np.median(d)),
+        p95=p95,
+        max=dmax,
+        length_a=len_a,
+        length_b=len_b,
+        length=len_real if len_real > 0 else planned_dist,
+        pct=pct,
+        pct_p95=pct95,
+        pct_max=pctmax,
+        scope=scope,
+        mission_summary=summary,
+    )
+
+
 def compare(a: object, b: object, *, max_gap: float = MAX_GAP_S) -> PairDiff:
     """算一对轨迹的差异（估计值）。任何异常情况都返回 ``ok=False``，不抛异常。"""
+    if _is_mission(a) or _is_mission(b):
+        return _compare_with_mission(a, b)
     ka, la = _keys(a)
     kb, lb = _keys(b)
     head = dict(a_key=ka, b_key=kb, a_label=la or ka, b_label=lb or kb)

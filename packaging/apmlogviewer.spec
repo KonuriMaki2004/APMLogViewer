@@ -45,9 +45,11 @@ hiddenimports = [
     # 入口自己转调的两个主模块（函数内 import，显式兜底）
     "apmlog.app",
     "apmlog.cli",
+    "apmlog.rpc",
     "apmlog.core.alerts",
     "apmlog.core.codebooks",
     "apmlog.core.events",
+    "apmlog.core.mission",
     "apmlog.core.model",
     "apmlog.core.reader",
     "apmlog.core.store",
@@ -58,6 +60,7 @@ hiddenimports = [
     "apmlog.ui.scandialog",
     "apmlog.ui.tracklegend",
     "apmlog.ui.loading",
+    "apmlog.ui.motion",
     "apmlog.paramexport",
     "apmlog.link.params",
     "apmlog.link.endpoint",
@@ -286,8 +289,39 @@ exe = EXE(
     icon=str(ICON) if ICON.is_file() else None,
 )
 
+# 独立控制台子进程入口（与 APMLogViewer.exe 共享 _internal，专供 AI Agent / 终端同步调用）
+cli_a = Analysis(
+    [str(ROOT / "run_cli.py")],
+    pathex=[str(ROOT)],
+    binaries=None,
+    datas=[],
+    hiddenimports=["apmlog.cli", "apmlog.rpc"],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=runtime_hooks,
+    excludes=excludes,
+    noarchive=False,
+    optimize=0,
+)
+cli_exe = EXE(
+    pyz,
+    cli_a.scripts,
+    [],
+    exclude_binaries=True,
+    name="apmlog-cli.exe",
+    debug=False,
+    strip=False,
+    upx=False,
+    console=True,
+    disable_windowed_traceback=False,
+    uac_admin=False,
+    uac_uiaccess=False,
+    icon=str(ICON) if ICON.is_file() else None,
+)
+
 coll = COLLECT(
     exe,
+    cli_exe,
     a.binaries,
     a.datas,
     strip=False,

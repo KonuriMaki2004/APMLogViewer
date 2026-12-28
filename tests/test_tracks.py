@@ -289,13 +289,9 @@ class TestLocalOnlyLogStaysLocal(unittest.TestCase):
 class TestSchemaAndKeys(unittest.TestCase):
     """版本号与键名规则：不 bump 会让 store.tracks() 静默少轨迹。"""
 
-    def test_schema_version_is_four(self) -> None:
-        """v3→4：无 GPS/无 ORGN 的纯视觉日志改为出本地轨迹，语义变了必须 bump。
-
-        真事故：开发中间快照也把 schema 写成 3 但内容是 kind="none"，
-        文件 size/mtime 不变 → is_fresh() 判有效 → 应用永远读不到轨迹。
-        """
-        self.assertEqual(RD.SCHEMA_VERSION, 4)
+    def test_schema_version_is_current(self) -> None:
+        """v3→4 改本地轨迹、v4→5 加损坏 TimeUS 防护，每次缓存语义变更都必须 bump。"""
+        self.assertEqual(RD.SCHEMA_VERSION, 5)
 
     def test_schema_3_cache_is_rejected(self) -> None:
         """上一版语义（含“无轨迹”那个脏中间态）的 schema=3 缓存必须作废重建。"""

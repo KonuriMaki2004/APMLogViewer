@@ -1,15 +1,13 @@
 # -*- coding: utf-8 -*-
-"""apmlog.ui.theme —— 整个应用的界面主题：跟随系统 / 浅色 / 深色 / 自定义。
+"""apmlog.ui.theme —— 现代设计系统与主题引擎（跟随系统 / 浅色 / 深色 / 自定义 / 插件主题）。
 
-为什么只换 QPalette 而不装全局 QSS：
-
-* 本项目的界面全是原生 Qt 控件（工具条、停靠窗、表格、树、对话框），palette 就能整体换肤；
-* 全局 QSS 会连带改写 QMenu/QToolTip/QScrollBar 的绘制，和 ``settings.install_tip_style``
-  装的 QProxyStyle 抢活，历史上这类混用最容易出“某个控件突然不刷新”的怪问题；
-* pyqtgraph 的曲线配色由 :mod:`apmlog.ui.seriesplot` 自己的 ``_THEME`` 管，地图是影像底图，
-  两者都不吃 palette —— 所以曲线配色继续由 ``settings["theme"]`` 单独控制。
-
-自定义模式下曲线用浅色还是深色，按“输入区底色”的亮度自动推：暗底配亮线，不会糊成一团。
+分层设计：
+* 统一由四色规格 ``(window, base, text, accent)`` 派生完整 Design Tokens，
+  同时生成 QPalette 与精炼现代 QSS（圆角卡片、细滚动条、扁平表头、胶囊按钮、
+  悬停高亮与聚焦描边），让暗色、浅色、自定义及第三方插件主题自动获得一致的现代质感；
+* 刻意不在全局 QSS 里覆写 ``QToolTip`` 字号，保留 ``settings.install_tip_style`` 的
+  QProxyStyle 提示字体控制；
+* pyqtgraph 曲线配色按输入区底色亮度自动推导暗/亮调色板。
 """
 from __future__ import annotations
 
@@ -41,12 +39,13 @@ CUSTOM_HINTS: dict[str, str] = {
     "c_accent": "选中行、游标、按钮高亮",
 }
 
+#: 现代航电工程配色：清爽高对比浅色 + 深空炭蓝暗色
 BUILTIN: dict[str, dict[str, str]] = {
-    "light": {"window": "#f2f3f5", "base": "#ffffff", "text": "#1f2328", "accent": "#2f6fed"},
-    "dark": {"window": "#2b2f36", "base": "#1e2227", "text": "#e8eaed", "accent": "#5b9dff"},
+    "light": {"window": "#f2f5f9", "base": "#ffffff", "text": "#17202b", "accent": "#0284c7"},
+    "dark": {"window": "#0f141b", "base": "#161e29", "text": "#e6edf3", "accent": "#38bdf8"},
 }
 
-#: 自定义的初值取浅色那套：用户想深就自己往深调，不会一上来就黑成一片
+#: 自定义的初值取浅色那套
 CUSTOM_DEFAULTS: dict[str, str] = {
     "c_window": BUILTIN["light"]["window"],
     "c_base": BUILTIN["light"]["base"],
@@ -54,11 +53,10 @@ CUSTOM_DEFAULTS: dict[str, str] = {
     "c_accent": BUILTIN["light"]["accent"],
 }
 
-#: 出任何问题都回到这个内置主题（插件主题失效时的黍底）
+#: 出任何问题都回到这个内置主题（插件主题失效时的兜底）
 DEFAULT_THEME = "system"
 
-#: 插件主题在设置里的存法：``plugin:<插件 id>:<主题 id>``。
-#: 存完整值而不是光主题 id，是为了停用/删插件后能一眼看出属于谁。
+#: 插件主题在设置里的存法：``plugin:<插件 id>:<主题 id>``
 PLUGIN_PREFIX = "plugin:"
 
 #: 四色角色的别名（插件写 window 或 c_window 都认）
@@ -90,14 +88,12 @@ def normalize_hex(value: Any, fallback: str) -> str:
 
 
 def _qcolor(value: Any) -> QtGui.QColor:
-    """收字符串也收 QColor。注意别用 str(QColor)：PySide6 里它不是十六进制，回解会变无效色。"""
     if isinstance(value, QtGui.QColor):
         return QtGui.QColor(value)
     return QtGui.QColor(str(value))
 
 
 def luminance(color: Any) -> float:
-    """0（全黑）~1（全白）的相对亮度，用来判断该配亮字还是暗字。"""
     c = _qcolor(color)
     if not c.isValid():
         c = QtGui.QColor("#808080")
@@ -106,7 +102,6 @@ def luminance(color: Any) -> float:
 
 
 def _lin(v: float) -> float:
-    """sRGB 单通道线性化（WCAG 相对亮度算法里的那一步）。"""
     return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
 
 
@@ -119,18 +114,12 @@ def rel_luminance(color: Any) -> float:
 
 
 def contrast(fg: Any, bg: Any) -> float:
-    """WCAG 对比度：1（完全同色）~21（黑白）。正文建议 ≥ 4.5。"""
     a, b = rel_luminance(fg), rel_luminance(bg)
     hi, lo = (a, b) if a >= b else (b, a)
     return (hi + 0.05) / (lo + 0.05)
 
 
 def readable(fg: Any, bg: Any, min_ratio: float = 4.5) -> str:
-    """保持色相，只把明度往对比度更高的方向推，推到能看清为止。
-
-    写死的辅助色（淡黄注释、灰色提示、模式色带上的文字）在另一套主题下
-    很容易“白底白字”，这里统一按实际底色算一遍，而不是靠人记住每个颜色属于哪套主题。
-    """
     f, b = _qcolor(fg), _qcolor(bg)
     if not f.isValid() or not b.isValid():
         return str(fg)
@@ -151,7 +140,6 @@ def readable(fg: Any, bg: Any, min_ratio: float = 4.5) -> str:
 
 
 def bg_of(widget: Optional[QtWidgets.QWidget]) -> str:
-    """控件实际露出来的底色（QLabel 默认透明，看到的是窗口色）。"""
     try:
         return widget.palette().color(QtGui.QPalette.ColorRole.Window).name()
     except Exception:                                # noqa: BLE001
@@ -163,7 +151,7 @@ def readable_on(widget: Optional[QtWidgets.QWidget], fg: Any, min_ratio: float =
 
 
 def _mix(a: str, b: str, fa: float) -> str:
-    """按权重 fa 混合两个颜色，用来生成禁用态、占位色、交替底色。"""
+    """按权重 fa 从 a 朝 b 混合：fa=0 返回 a，fa=1 返回 b。"""
     ca, cb = QtGui.QColor(a).toRgb(), QtGui.QColor(b).toRgb()
     fb = 1.0 - fa
     return "#{:02x}{:02x}{:02x}".format(
@@ -173,8 +161,13 @@ def _mix(a: str, b: str, fa: float) -> str:
     )
 
 
+def _rgba(hex_color: str, alpha: float) -> str:
+    c = QtGui.QColor(hex_color).toRgb()
+    a = max(0, min(255, int(round(alpha * 255))))
+    return f"rgba({c.red()}, {c.green()}, {c.blue()}, {a})"
+
+
 def system_scheme(app: Optional[QtWidgets.QApplication] = None) -> str:
-    """返回 "dark"/"light"。任何一步不可用都退回 light，绝不上抛。"""
     app = app or QtWidgets.QApplication.instance()
     try:
         cs = app.styleHints().colorScheme()
@@ -182,19 +175,18 @@ def system_scheme(app: Optional[QtWidgets.QApplication] = None) -> str:
             return "dark"
         if cs == QtCore.Qt.ColorScheme.Light:
             return "light"
-    except Exception:                                # noqa: BLE001 老 Qt / 无头环境
+    except Exception:                                # noqa: BLE001
         pass
-    try:                                             # 兜底：看当前窗口底色是明是暗
+    try:
         return "dark" if luminance(app.palette().color(QtGui.QPalette.ColorRole.Window)) < 0.5 else "light"
     except Exception:                                # noqa: BLE001
         return "light"
 
 
 # --------------------------------------------------------------------------- #
-# 规格 → palette
+# 规格 → Design Tokens + QPalette + QSS
 # --------------------------------------------------------------------------- #
 def spec_for(mode: str, custom: Optional[Mapping[str, Any]] = None) -> dict[str, str]:
-    """把界面主题模式摊平成四个具体颜色；未知模式一律按 system 处理。"""
     m = str(mode or "system")
     if m in ("light", "dark"):
         return dict(BUILTIN[m])
@@ -210,15 +202,336 @@ def spec_for(mode: str, custom: Optional[Mapping[str, Any]] = None) -> dict[str,
 
 
 def curve_for(spec: Mapping[str, str]) -> str:
-    """曲线配色：输入区底色暗 → 用 dark 调色板（亮线），否则 light。"""
     return "dark" if luminance(spec.get("base", "#ffffff")) < 0.5 else "light"
+
+
+def tokens_for(spec: Mapping[str, str]) -> dict[str, Any]:
+    """从四色规格派生完整现代 UI Design Tokens。"""
+    win = str(spec.get("window", BUILTIN["light"]["window"]))
+    base = str(spec.get("base", BUILTIN["light"]["base"]))
+    text = str(spec.get("text", BUILTIN["light"]["text"]))
+    accent = str(spec.get("accent", BUILTIN["light"]["accent"]))
+    is_dark = luminance(win) < 0.5
+
+    elevated = _mix(win, "#ffffff", 0.05) if is_dark else _mix(base, win, 0.15)
+    card = _mix(base, "#ffffff", 0.04) if is_dark else base
+    hover = _mix(card, "#ffffff", 0.08) if is_dark else _mix(card, text, 0.06)
+    pressed = _mix(card, "#ffffff", 0.14) if is_dark else _mix(card, text, 0.11)
+    border = _mix(win, "#ffffff", 0.13) if is_dark else _mix(win, text, 0.14)
+    border_soft = _mix(win, "#ffffff", 0.08) if is_dark else _mix(win, text, 0.09)
+    muted = _mix(text, win, 0.48)
+    disabled = _mix(text, win, 0.62)
+    alt = _mix(base, win, 0.38)
+    on_accent = "#0a1016" if luminance(accent) > 0.56 else "#ffffff"
+    accent_hover = _mix(accent, "#ffffff", 0.15) if is_dark else _mix(accent, "#000000", 0.12)
+    accent_soft = _rgba(accent, 0.18 if is_dark else 0.14)
+    scroll_thumb = _rgba(text, 0.24 if is_dark else 0.20)
+    scroll_hover = _rgba(text, 0.42 if is_dark else 0.36)
+
+    return {
+        "is_dark": is_dark,
+        "window": win,
+        "base": base,
+        "text": text,
+        "accent": accent,
+        "elevated": elevated,
+        "card": card,
+        "hover": hover,
+        "pressed": pressed,
+        "border": border,
+        "border_soft": border_soft,
+        "muted": muted,
+        "disabled": disabled,
+        "alt": alt,
+        "on_accent": on_accent,
+        "accent_hover": accent_hover,
+        "accent_soft": accent_soft,
+        "scroll_thumb": scroll_thumb,
+        "scroll_hover": scroll_hover,
+    }
+
+
+def build_app_qss(spec: Mapping[str, str]) -> str:
+    """生成现代统一 QSS（不覆盖 QToolTip 字号，保持与 QProxyStyle 兼容）。"""
+    tk = tokens_for(spec)
+    return f"""
+QMainWindow, QDialog, QWidget#LoadingOverlay {{
+    background-color: {tk['window']};
+    color: {tk['text']};
+}}
+QToolBar#MainToolbar {{
+    background-color: {tk['elevated']};
+    border: none;
+    border-bottom: 1px solid {tk['border']};
+    padding: 4px 8px;
+    spacing: 4px;
+}}
+QToolBar#MainToolbar::separator {{
+    background-color: {tk['border_soft']};
+    width: 1px;
+    margin: 6px 4px;
+}}
+QToolBar#MainToolbar QToolButton {{
+    background-color: transparent;
+    color: {tk['text']};
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 4px 9px;
+}}
+QToolBar#MainToolbar QToolButton:hover {{
+    background-color: {tk['hover']};
+    border-color: {tk['border_soft']};
+}}
+QToolBar#MainToolbar QToolButton:pressed {{
+    background-color: {tk['pressed']};
+}}
+QToolBar#MainToolbar QToolButton:checked {{
+    background-color: {tk['accent_soft']};
+    border-color: {tk['accent']};
+    color: {tk['accent']};
+}}
+QPushButton#NavPillButton {{
+    background-color: transparent;
+    border: none;
+    border-radius: 7px;
+    padding: 3px 12px;
+    color: {tk['muted']};
+}}
+QPushButton#NavPillButton:hover {{
+    color: {tk['text']};
+}}
+QPushButton#NavPillButton[active="true"] {{
+    color: {tk['accent']};
+}}
+QWidget#SidebarCard {{
+    background-color: {tk['elevated']};
+    border-right: 1px solid {tk['border_soft']};
+}}
+QWidget#TimelineDock {{
+    background-color: {tk['elevated']};
+    border-top: 1px solid {tk['border']};
+}}
+QTabWidget#MainTabs::pane {{
+    border: none;
+    background-color: {tk['window']};
+}}
+QSplitter::handle {{
+    background-color: {tk['border_soft']};
+}}
+QSplitter::handle:horizontal {{
+    width: 2px;
+}}
+QSplitter::handle:vertical {{
+    height: 2px;
+}}
+QSplitter::handle:hover {{
+    background-color: {tk['accent']};
+}}
+QPushButton {{
+    background-color: {tk['card']};
+    color: {tk['text']};
+    border: 1px solid {tk['border']};
+    border-radius: 6px;
+    padding: 4px 11px;
+}}
+QPushButton:hover {{
+    background-color: {tk['hover']};
+    border-color: {tk['accent']};
+}}
+QPushButton:pressed {{
+    background-color: {tk['pressed']};
+}}
+QPushButton:checked {{
+    background-color: {tk['accent']};
+    border-color: {tk['accent']};
+    color: {tk['on_accent']};
+    font-weight: 600;
+}}
+QPushButton:disabled {{
+    color: {tk['disabled']};
+    background-color: {tk['window']};
+    border-color: {tk['border_soft']};
+}}
+QPushButton[role="primary"] {{
+    background-color: {tk['accent']};
+    color: {tk['on_accent']};
+    border: 1px solid {tk['accent']};
+    font-weight: 600;
+}}
+QPushButton[role="primary"]:hover {{
+    background-color: {tk['accent_hover']};
+    border-color: {tk['accent_hover']};
+}}
+QLineEdit, QPlainTextEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
+    background-color: {tk['base']};
+    color: {tk['text']};
+    border: 1px solid {tk['border']};
+    border-radius: 6px;
+    padding: 4px 8px;
+    selection-background-color: {tk['accent']};
+    selection-color: {tk['on_accent']};
+}}
+QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
+    border-color: {tk['accent']};
+}}
+QComboBox::drop-down {{
+    border: none;
+    width: 20px;
+}}
+QComboBox QAbstractItemView {{
+    background-color: {tk['card']};
+    color: {tk['text']};
+    border: 1px solid {tk['border']};
+    border-radius: 6px;
+    selection-background-color: {tk['accent_soft']};
+    selection-color: {tk['text']};
+    outline: 0;
+}}
+QListWidget, QTreeWidget, QTableWidget, QTableView {{
+    background-color: {tk['base']};
+    alternate-background-color: {tk['alt']};
+    color: {tk['text']};
+    border: 1px solid {tk['border_soft']};
+    border-radius: 7px;
+    gridline-color: {tk['border_soft']};
+    outline: 0;
+}}
+QListWidget::item, QTreeWidget::item {{
+    padding: 3px 6px;
+    border-radius: 4px;
+}}
+QListWidget::item:hover, QTreeWidget::item:hover {{
+    background-color: {tk['hover']};
+}}
+QListWidget::item:selected, QTreeWidget::item:selected,
+QTableWidget::item:selected, QTableView::item:selected {{
+    background-color: {tk['accent_soft']};
+    color: {tk['text']};
+}}
+QHeaderView::section {{
+    background-color: {tk['elevated']};
+    color: {tk['muted']};
+    border: none;
+    border-bottom: 1px solid {tk['border']};
+    border-right: 1px solid {tk['border_soft']};
+    padding: 5px 8px;
+    font-weight: 600;
+}}
+QGroupBox {{
+    border: 1px solid {tk['border']};
+    border-radius: 8px;
+    margin-top: 10px;
+    padding-top: 8px;
+    background-color: {tk['elevated']};
+}}
+QGroupBox::title {{
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 6px;
+    color: {tk['muted']};
+    font-weight: 600;
+}}
+QProgressBar {{
+    background-color: {tk['base']};
+    border: 1px solid {tk['border']};
+    border-radius: 8px;
+    text-align: center;
+    color: {tk['text']};
+}}
+QProgressBar::chunk {{
+    background-color: {tk['accent']};
+    border-radius: 7px;
+}}
+QCheckBox {{
+    spacing: 6px;
+    color: {tk['text']};
+}}
+QCheckBox::indicator {{
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: 1px solid {tk['border']};
+    background-color: {tk['base']};
+}}
+QCheckBox::indicator:hover {{
+    border-color: {tk['accent']};
+}}
+QCheckBox::indicator:checked {{
+    background-color: {tk['accent']};
+    border-color: {tk['accent']};
+}}
+QStatusBar {{
+    background-color: {tk['elevated']};
+    color: {tk['muted']};
+    border-top: 1px solid {tk['border_soft']};
+    padding: 2px 8px;
+}}
+QStatusBar::item {{
+    border: none;
+}}
+QMenu {{
+    background-color: {tk['card']};
+    color: {tk['text']};
+    border: 1px solid {tk['border']};
+    border-radius: 8px;
+    padding: 4px;
+}}
+QMenu::item {{
+    padding: 5px 20px 5px 12px;
+    border-radius: 5px;
+}}
+QMenu::item:selected {{
+    background-color: {tk['accent_soft']};
+    color: {tk['text']};
+}}
+QMenu::separator {{
+    height: 1px;
+    background: {tk['border_soft']};
+    margin: 4px 8px;
+}}
+QScrollBar:vertical {{
+    background: transparent;
+    width: 8px;
+    margin: 2px 1px 2px 1px;
+}}
+QScrollBar::handle:vertical {{
+    background: {tk['scroll_thumb']};
+    min-height: 28px;
+    border-radius: 4px;
+}}
+QScrollBar::handle:vertical:hover {{
+    background: {tk['scroll_hover']};
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+    background: none;
+    height: 0px;
+}}
+QScrollBar:horizontal {{
+    background: transparent;
+    height: 8px;
+    margin: 1px 2px 1px 2px;
+}}
+QScrollBar::handle:horizontal {{
+    background: {tk['scroll_thumb']};
+    min-width: 28px;
+    border-radius: 4px;
+}}
+QScrollBar::handle:horizontal:hover {{
+    background: {tk['scroll_hover']};
+}}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{
+    background: none;
+    width: 0px;
+}}
+"""
 
 
 # --------------------------------------------------------------------------- #
 # 插件主题（外部插件提供的四色主题）
 # --------------------------------------------------------------------------- #
 def theme_value(plugin_id: str, theme_id: str) -> str:
-    """插件主题在设置/信号里的规范值。"""
     return f"{PLUGIN_PREFIX}{plugin_id}:{theme_id}"
 
 
@@ -227,7 +540,6 @@ def is_plugin_theme(value: Any) -> bool:
 
 
 def parse_plugin_theme(value: Any) -> Optional[tuple[str, str]]:
-    """``plugin:<pid>:<主题>`` → (pid, 主题)；不是这个形式就返回 None。"""
     s = str(value or "")
     if not s.startswith(PLUGIN_PREFIX):
         return None
@@ -238,7 +550,6 @@ def parse_plugin_theme(value: Any) -> Optional[tuple[str, str]]:
 
 
 def spec_from_theme(theme: Any) -> dict[str, str]:
-    """插件主题 → 四色规格。缺角色或颜色非法就抛 ``ValueError``（不猜、不修正）。"""
     colors = theme.get("colors") if isinstance(theme, Mapping) else getattr(theme, "colors", None)
     if not isinstance(colors, Mapping):
         raise ValueError("主题必须给出 colors（window/base/text/accent 四色）")
@@ -259,28 +570,43 @@ def spec_from_theme(theme: Any) -> dict[str, str]:
     return out
 
 
+def _apply_palette_and_style(app: QtWidgets.QApplication, spec: Mapping[str, str]) -> None:
+    """只把调色板刷到 QApplication（不装全局 QSS，避免 Qt 用 QStyleSheetStyle 包住
+    _TipStyle 代理或清掉独立控件的 autoFillBackground）；现代 QSS 由主窗按需通过
+    :func:`apply_window_qss` 施加。"""
+    app.setPalette(palette_for(spec))
+
+
+def apply_window_qss(window: Optional[QtWidgets.QWidget], spec: Mapping[str, str]) -> None:
+    """把现代设计系统 QSS 应用到主窗/顶层对话框，不影响 QApplication 级样式代理。"""
+    if window is None:
+        return
+    try:
+        window.setStyleSheet(build_app_qss(spec))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def apply_spec(app: Optional[QtWidgets.QApplication], spec: Mapping[str, str],
                curve: str = "") -> str:
-    """把一份**已校验**的四色规格刷成 palette；返回曲线配色。"""
     if app is None:
         return curve if curve in ("light", "dark") else "light"
-    app.setPalette(palette_for(spec))
+    _apply_palette_and_style(app, spec)
     return curve if curve in ("light", "dark") else curve_for(spec)
 
 
 def palette_for(spec: Mapping[str, str]) -> QtGui.QPalette:
-    """由四色规格生成完整 QPalette（含禁用态、交替底色、提示框、选中反白）。"""
-    win = str(spec.get("window", "#f2f3f5"))
-    base = str(spec.get("base", "#ffffff"))
-    text = str(spec.get("text", "#1f2328"))
-    accent = str(spec.get("accent", "#2f6fed"))
+    win = str(spec.get("window", BUILTIN["light"]["window"]))
+    base = str(spec.get("base", BUILTIN["light"]["base"]))
+    text = str(spec.get("text", BUILTIN["light"]["text"]))
+    accent = str(spec.get("accent", BUILTIN["light"]["accent"]))
 
     pal = QtGui.QPalette()
-    on_accent = "#ffffff" if luminance(accent) < 0.6 else "#111318"
-    disabled = _mix(text, win, 0.55)                 # 禁用文字：往底色靠一点
+    on_accent = "#0a1016" if luminance(accent) > 0.56 else "#ffffff"
+    disabled = _mix(text, win, 0.55)
     placeholder = _mix(text, base, 0.62)
-    alternate = _mix(base, win, 0.45)
-    tip_bg = _mix(base, "#ffffe1", 0.12)
+    alternate = _mix(base, win, 0.42)
+    tip_bg = _mix(base, "#ffffe1", 0.08)
 
     roles_active: list[tuple[QtGui.QPalette.ColorRole, str]] = [
         (QtGui.QPalette.ColorRole.Window, win),
@@ -314,20 +640,15 @@ def palette_for(spec: Mapping[str, str]) -> QtGui.QPalette:
 
 def apply(app: Optional[QtWidgets.QApplication], mode: str,
           custom: Optional[Mapping[str, Any]] = None) -> str:
-    """把主题刷到整个应用；返回该主题下推荐的曲线配色。"""
     if app is None:
         return "light"
     spec = spec_for(mode, custom)
-    app.setPalette(palette_for(spec))
+    _apply_palette_and_style(app, spec)
     return curve_for(spec)
 
 
 def apply_settings(app: Optional[QtWidgets.QApplication] = None,
                    settings_obj: Any = None) -> str:
-    """从 Settings 读 ui_theme + c_*，刷 palette，返回推荐曲线配色。
-
-    延迟导入 settings 是为了让本模块能被单独 import（不触发设置文件读写）。
-    """
     if settings_obj is None:
         from apmlog.ui.settings import settings as _s
         settings_obj = _s()

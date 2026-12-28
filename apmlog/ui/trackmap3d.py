@@ -35,6 +35,7 @@ from ._tiles import (BUILTIN_SOURCES, DEFAULT_SOURCE, TileSource, TileStore,
                      default_cache_dir)
 from .mapcolors import SEV_COLORS, ramp_color
 from . import modecolors as mcol
+from .motion import Camera3DFly
 from .tracklegend import TRACK_COLORS
 
 log = logging.getLogger(__name__)
@@ -155,7 +156,13 @@ void main() {
     vec4 c = texture(u_tex, v_uv) * u_tint;
     float d = min(min(v_uv.x, 1.0 - v_uv.x), min(v_uv.y, 1.0 - v_uv.y));
     float k = smoothstep(0.0, max(0.0001, u_edge), d);
-    frag = vec4(mix(u_bg.rgb, c.rgb, k), mix(u_bg.a, c.a, k));
+    if (u_bg.a < 0.01) {
+        float a = c.a * k;
+        if (a <= 0.005) discard;
+        frag = vec4(c.rgb, a);
+    } else {
+        frag = vec4(mix(u_bg.rgb, c.rgb, k), mix(u_bg.a, c.a, k));
+    }
 }
 """
 
@@ -655,10 +662,14 @@ class _Hud(QtWidgets.QWidget):
         p.drawText(QtCore.QRectF(lx - 8, ly - 7, 16, 14),
                    QtCore.Qt.AlignmentFlag.AlignCenter, "N")
         hdg_disp = int(round(view_hdg)) % 360
-        p.setPen(QtGui.QColor("#9fb0bd"))
-        p.drawText(QtCore.QRectF(self.width() - 176, cy + r + 16, 166, 16),
-                   QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
-                   f"视角 {hdg_disp}° · 俯角 {self._pitch:.0f}°")
+        cap = f"视角 {hdg_disp}° · 俯角 {self._pitch:.0f}°"
+        cw = fm.horizontalAdvance(cap) + 14
+        cap_rect = QtCore.QRectF(self.width() - cw - 10, cy + r + 15, cw, 18)
+        p.setPen(QtCore.Qt.PenStyle.NoPen)
+        p.setBrush(QtGui.QColor(12, 16, 20, 175))
+        p.drawRoundedRect(cap_rect, 4, 4)
+        p.setPen(QtGui.QColor("#e8eef2"))
+        p.drawText(cap_rect, QtCore.Qt.AlignmentFlag.AlignCenter, cap)
 
 
 # --------------------------------------------------------------------------- #
@@ -678,6 +689,9 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
     MAX_POINTS = 4000
     CLICK_RADIUS_PX = 14.0
     MAX_GROUND_TILES = 48
+    MAX_FAR_GROUND_TILES = 49
+    FAR_TERRAIN_MIN_HALF_M = 3500.0
+    FAR_TERRAIN_MAX_HALF_M = 35000.0
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None,
                  tiles: Optional[TileStore] = None,
@@ -759,6 +773,7 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
         self._u_sky_bottom: int = -1
         self._batches: list[_Batch] = []
         self._b_ground: Optional[_TexBatch] = None
+        self._b_ground_far: Optional[_TexBatch] = None
         self._b_grid: Optional[_Batch] = None
         self._b_proj: Optional[_Batch] = None
         self._b_tracks: list[_Batch] = []
@@ -775,6 +790,12 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
         self._ground_key: tuple = ()
         self._ground_requested: set[tuple] = set()
         self._tex_dirty = False
+        self._tex_far: Optional[QtOpenGL.QOpenGLTexture] = None
+        self._ground_far_image: Optional[QtGui.QImage] = None
+        self._ground_far_meta: Optional[_GroundMeta] = None
+        self._ground_far_key: tuple = ()
+        self._tex_far_dirty = False
+        self._ground_radius_m: float = 0.0
 
         # ---- DEM 真实地形 ----
         self._dem_meta: Optional[dem.DemCoverage] = None
@@ -815,6 +836,7 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
         self._volt_t = np.empty(0)
         self._volt_v = np.empty(0)
         self._hud_collapsed = False
+        self._cam_fly = Camera3DFly(self)
         self._hover_timer = QtCore.QElapsedTimer()
         self._hover_timer.start()
         self._gl_debug = os.environ.get("APMLOG_GL_DEBUG", "").strip() in ("1", "true", "yes")
@@ -971,6 +993,7 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
         self._refresh_model()
         self._origin = self._detect_origin()
         self._ground_key = ()
+        self._ground_far_key = ()
         if self._tracks:
             self.fit_view()
         self._rebuild_static()
@@ -1078,8 +1101,12 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
         self._ground_key = ()
         self._ground_meta = None
         self._ground_image = None
+        self._ground_far_key = ()
+        self._ground_far_meta = None
+        self._ground_far_image = None
         self._ground_requested.clear()
         self._tex_dirty = True
+        self._tex_far_dirty = True
         self._rebuild_static()
         self._update_hud()
         self.update()
@@ -1189,11 +1216,37 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
             log.exception("3D 导出 PNG 异常: %s", exc)
             return False
 
-    def fit_view(self) -> None:
+    def fit_view(self, animate: bool = False) -> None:
         lo, hi = self._bbox()
-        self._cam.frame(lo, hi)
-        if self._cam.pitch < 5.0:
-            self._cam.pitch = 32.0
+        if not animate:
+            self._cam_fly.stop()
+            self._cam.frame(lo, hi)
+            if self._cam.pitch < 5.0:
+                self._cam.pitch = 32.0
+            self.update()
+            return
+        probe = gm.OrbitCamera(
+            target=list(self._cam.target),
+            distance=self._cam.distance,
+            yaw=self._cam.yaw,
+            pitch=self._cam.pitch,
+        )
+        probe.frame(lo, hi)
+        if probe.pitch < 5.0:
+            probe.pitch = 32.0
+        self._cam_fly.fly(
+            self._cam,
+            yaw=probe.yaw,
+            pitch=probe.pitch,
+            distance=probe.distance,
+            target=probe.target,
+            on_step=self._on_cam_anim_step,
+            duration_ms=320,
+        )
+
+    def _on_cam_anim_step(self) -> None:
+        self._upload_dynamic()
+        self._update_hud()
         self.update()
 
     # ================================================================ 场景构建
@@ -1428,33 +1481,12 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
             return None
         return (float(la.min()), float(la.max()), float(lo.min()), float(lo.max()))
 
-    def _prepare_ground(self) -> None:
-        """为 geodetic 场景拼地面影像 / DEM；local 场景清掉纹理。"""
-        if self._mode != MODE_GEODETIC:
-            self._ground_meta = None
-            self._ground_image = None
-            self._dem_meta = None
-            self._dem_h = None
-            self._dem_loaded.clear()
-            self._dem_requested.clear()
-            self._dem_timer.stop()
-            if self._b_ground is not None:
-                self._b_ground.upload(None)
-            return
-        bbox = self._wgs_bbox()
-        if bbox is None:
-            self._ground_meta = None
-            self._ground_image = None
-            return
-        lat0, lat1, lon0, lon1 = bbox
-        dlat = max(1e-6, lat1 - lat0) * 0.25
-        dlon = max(1e-6, lon1 - lon0) * 0.25
-        lat0, lat1 = lat0 - dlat, lat1 + dlat
-        lon0, lon1 = lon0 - dlon, lon1 + dlon
-        # DEM 先准备：地面网格顶点需要高程；瓦片未到时高度为 0（平面）
-        self._prepare_dem(lat0, lat1, lon0, lon1)
-        datum = str(getattr(self._src, "datum", "WGS84") or "WGS84")
-        # 角点做基准变换（GCJ-02 底图必须换到加偏坐标系再取瓦片）
+    def _ground_meta_for_bbox(self, lat0: float, lat1: float,
+                              lon0: float, lon1: float,
+                              datum: str, max_tiles: int,
+                              max_zoom: int = 18,
+                              min_zoom: int = 6) -> Optional[_GroundMeta]:
+        """按经纬度包围盒与瓦片预算选出合适缩放级的地面瓦片网格元数据。"""
         cs = []
         for la, lo in ((lat0, lon0), (lat0, lon1), (lat1, lon0), (lat1, lon1)):
             try:
@@ -1467,34 +1499,135 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
         dlon0 = min(c[1] for c in cs)
         dlon1 = max(c[1] for c in cs)
 
-        z = int(min(18, getattr(self._src, "max_zoom", 18)))
+        z_hi = int(min(max_zoom, getattr(self._src, "max_zoom", 18)))
+        z_lo = max(1, min(z_hi, int(min_zoom)))
+        z = z_hi
         x0 = y0 = x1 = y1 = 0
-        while z > 10:
+        while z > z_lo:
             x0, y0, _, _ = tm.lonlat_to_tile(dlat0, dlon0, z)
             x1, y1, _, _ = tm.lonlat_to_tile(dlat1, dlon1, z)
             x0, x1 = sorted((x0, x1))
             y0, y1 = sorted((y0, y1))
-            if (x1 - x0 + 1) * (y1 - y0 + 1) <= self.MAX_GROUND_TILES:
+            if (x1 - x0 + 1) * (y1 - y0 + 1) <= max_tiles:
                 break
             z -= 1
+        else:
+            x0, y0, _, _ = tm.lonlat_to_tile(dlat0, dlon0, z)
+            x1, y1, _, _ = tm.lonlat_to_tile(dlat1, dlon1, z)
+            x0, x1 = sorted((x0, x1))
+            y0, y1 = sorted((y0, y1))
         cols, rows = x1 - x0 + 1, y1 - y0 + 1
         if cols <= 0 or rows <= 0:
-            return
-        meta = _GroundMeta(z=z, x0=x0, y0=y0, cols=cols, rows=rows,
+            return None
+        return _GroundMeta(z=z, x0=x0, y0=y0, cols=cols, rows=rows,
                            px0=float(x0 * tm.TILE_SIZE), px1=float((x1 + 1) * tm.TILE_SIZE),
                            py0=float(y0 * tm.TILE_SIZE), py1=float((y1 + 1) * tm.TILE_SIZE),
                            datum=datum)
-        if meta.key() != self._ground_key or self._ground_image is None:
-            self._ground_key = meta.key()
-            self._ground_meta = meta
-            self._ground_image = QtGui.QImage(cols * tm.TILE_SIZE, rows * tm.TILE_SIZE,
-                                              QtGui.QImage.Format.Format_ARGB32)
-            self._ground_image.fill(QtGui.QColor("#20262c"))
-            self._ground_requested.clear()
-            self._tex_dirty = True
-        self._request_tiles(meta)
-        self._build_ground_mesh(meta)
-        self._blit_cached_tiles(meta)
+
+    def _prepare_ground(self) -> None:
+        """为 geodetic 场景拼双层地面影像（近景高清 + 远景地形全貌）与 DEM；local 清纹理。"""
+        if self._mode != MODE_GEODETIC:
+            self._ground_meta = None
+            self._ground_image = None
+            self._ground_far_meta = None
+            self._ground_far_image = None
+            self._ground_radius_m = 0.0
+            self._dem_meta = None
+            self._dem_h = None
+            self._dem_loaded.clear()
+            self._dem_requested.clear()
+            self._dem_timer.stop()
+            if self._b_ground is not None:
+                self._b_ground.upload(None)
+            if self._b_ground_far is not None:
+                self._b_ground_far.upload(None)
+            return
+        bbox = self._wgs_bbox()
+        if bbox is None:
+            self._ground_meta = None
+            self._ground_image = None
+            self._ground_far_meta = None
+            self._ground_far_image = None
+            self._ground_radius_m = 0.0
+            return
+        lat0, lat1, lon0, lon1 = bbox
+        clat = 0.5 * (lat0 + lat1)
+        clon = 0.5 * (lon0 + lon1)
+        deg_lat = 1.0 / 111320.0
+        deg_lon = 1.0 / (111320.0 * max(0.2, math.cos(math.radians(clat))))
+        span_m = max((lat1 - lat0) / deg_lat, (lon1 - lon0) / deg_lon, 50.0)
+
+        # 近景高清范围：至少在轨迹外扩 220 m，确保飞行区与周边建筑清晰
+        near_pad_m = max(span_m * 0.45, 220.0)
+        n_lat0, n_lat1 = lat0 - near_pad_m * deg_lat, lat1 + near_pad_m * deg_lat
+        n_lon0, n_lon1 = lon0 - near_pad_m * deg_lon, lon1 + near_pad_m * deg_lon
+
+        # 远景全景范围：至少半径 3.5 km（7 km × 7 km 全貌），长航线按 5× 轨迹跨度扩展
+        far_half_m = min(self.FAR_TERRAIN_MAX_HALF_M,
+                         max(span_m * 5.0, self.FAR_TERRAIN_MIN_HALF_M))
+        f_lat0, f_lat1 = clat - far_half_m * deg_lat, clat + far_half_m * deg_lat
+        f_lon0, f_lon1 = clon - far_half_m * deg_lon, clon + far_half_m * deg_lon
+
+        # DEM 按远景全景范围统一拉取：近远两层共用同一份高程与基准，接缝零落差
+        self._prepare_dem(f_lat0, f_lat1, f_lon0, f_lon1)
+
+        datum = str(getattr(self._src, "datum", "WGS84") or "WGS84")
+        near_meta = self._ground_meta_for_bbox(
+            n_lat0, n_lat1, n_lon0, n_lon1, datum,
+            max_tiles=self.MAX_GROUND_TILES, max_zoom=18, min_zoom=10)
+        far_max_z = max(6, (near_meta.z - 2) if near_meta is not None else 15)
+        far_meta = self._ground_meta_for_bbox(
+            f_lat0, f_lat1, f_lon0, f_lon1, datum,
+            max_tiles=self.MAX_FAR_GROUND_TILES, max_zoom=far_max_z, min_zoom=6)
+        if far_meta is not None and near_meta is not None and far_meta.z >= near_meta.z:
+            far_meta = None
+
+        # 1. 远景全景层
+        if far_meta is not None:
+            if far_meta.key() != self._ground_far_key or self._ground_far_image is None:
+                self._ground_far_key = far_meta.key()
+                self._ground_far_meta = far_meta
+                self._ground_far_image = QtGui.QImage(
+                    far_meta.cols * tm.TILE_SIZE, far_meta.rows * tm.TILE_SIZE,
+                    QtGui.QImage.Format.Format_ARGB32)
+                self._ground_far_image.fill(QtGui.QColor("#20262c"))
+                self._tex_far_dirty = True
+            self._request_tiles(far_meta)
+            z_bias = -max(0.25, far_half_m * 0.00015)
+            far_r = self._build_ground_mesh(far_meta, self._b_ground_far, z_bias=z_bias)
+            self._blit_cached_tiles(far_meta, self._ground_far_image)
+        else:
+            self._ground_far_key = ()
+            self._ground_far_meta = None
+            self._ground_far_image = None
+            far_r = 0.0
+            if self._b_ground_far is not None:
+                self._b_ground_far.upload(None)
+
+        # 2. 近景高清层（有远景兜底时底色透明，未加载完的瓦片先透出远景）
+        near_r = 0.0
+        if near_meta is not None:
+            if near_meta.key() != self._ground_key or self._ground_image is None:
+                self._ground_key = near_meta.key()
+                self._ground_meta = near_meta
+                self._ground_image = QtGui.QImage(
+                    near_meta.cols * tm.TILE_SIZE, near_meta.rows * tm.TILE_SIZE,
+                    QtGui.QImage.Format.Format_ARGB32)
+                self._ground_image.fill(
+                    QtGui.QColor(0, 0, 0, 0) if far_meta is not None
+                    else QtGui.QColor("#20262c"))
+                self._tex_dirty = True
+            self._request_tiles(near_meta)
+            near_r = self._build_ground_mesh(near_meta, self._b_ground, z_bias=0.0)
+            self._blit_cached_tiles(near_meta, self._ground_image)
+        else:
+            self._ground_key = ()
+            self._ground_meta = None
+            self._ground_image = None
+            if self._b_ground is not None:
+                self._b_ground.upload(None)
+
+        self._ground_radius_m = max(far_r, near_r)
 
     # ---------------------------------------------------------------- DEM
     def _terrain_on(self) -> bool:
@@ -1625,10 +1758,12 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
                 except Exception:                  # noqa: BLE001 网络层异常不影响 3D
                     log.debug("3D 瓦片请求失败 %s", key, exc_info=True)
 
-    def _blit_cached_tiles(self, meta: _GroundMeta) -> None:
-        if self._ground_image is None:
+    def _blit_cached_tiles(self, meta: _GroundMeta,
+                           image: Optional[QtGui.QImage] = None) -> None:
+        img = image if image is not None else self._ground_image
+        if img is None:
             return
-        p = QtGui.QPainter(self._ground_image)
+        p = QtGui.QPainter(img)
         try:
             for yy in range(meta.y0, meta.y0 + meta.rows):
                 for xx in range(meta.x0, meta.x0 + meta.cols):
@@ -1646,28 +1781,37 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
 
     def _on_tile_ready(self, name: str, z: int, x: int, y: int,
                        pm: QtGui.QPixmap) -> None:
-        meta = self._ground_meta
-        if meta is None or name != self._src.name or z != meta.z:
+        if name != self._src.name or pm.isNull():
             return
-        if not (meta.x0 <= x < meta.x0 + meta.cols and meta.y0 <= y < meta.y0 + meta.rows):
-            return
-        if self._ground_image is None or pm.isNull():
-            return
-        p = QtGui.QPainter(self._ground_image)
-        try:
-            p.drawPixmap((x - meta.x0) * tm.TILE_SIZE, (y - meta.y0) * tm.TILE_SIZE, pm)
-        finally:
-            p.end()
-        self._tex_dirty = True
-        self.update()
+        hit = False
+        for meta, img, flag in (
+            (self._ground_meta, self._ground_image, "_tex_dirty"),
+            (self._ground_far_meta, self._ground_far_image, "_tex_far_dirty"),
+        ):
+            if meta is None or img is None or z != meta.z:
+                continue
+            if not (meta.x0 <= x < meta.x0 + meta.cols and meta.y0 <= y < meta.y0 + meta.rows):
+                continue
+            p = QtGui.QPainter(img)
+            try:
+                p.drawPixmap((x - meta.x0) * tm.TILE_SIZE, (y - meta.y0) * tm.TILE_SIZE, pm)
+            finally:
+                p.end()
+            setattr(self, flag, True)
+            hit = True
+        if hit:
+            self.update()
 
-    def _build_ground_mesh(self, meta: _GroundMeta) -> None:
+    def _build_ground_mesh(self, meta: _GroundMeta,
+                           batch: Optional[_TexBatch] = None,
+                           z_bias: float = 0.0) -> float:
         """贴图地面网格；顶点按瓦片像素反算经纬度，GCJ 底图也不会整体错位。
 
-        平面模式 8×8；DEM 模式 64×64 并逐点采样高程，保证短距航线足够平滑。
+        平面模式 8×8；DEM 模式 64×64 并逐点采样高程。返回网格最远角点到原点的水平半径（米）。
         """
-        if self._b_ground is None or not self._gl_ok:
-            return
+        tgt = batch if batch is not None else self._b_ground
+        if tgt is None or not self._gl_ok:
+            return 0.0
         terrain = self._terrain_on()
         n = 64 if terrain else 8
         world = float(tm.TILE_SIZE * (1 << meta.z))
@@ -1700,7 +1844,7 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
                 except Exception:              # noqa: BLE001 单点换算失败就用 0
                     wla, wlo = lat_d, lon_d
                     e, nn = 0.0, 0.0
-                hgt = self._terrain_height(wla, wlo) if terrain else 0.0
+                hgt = (self._terrain_height(wla, wlo) if terrain else 0.0) + float(z_bias)
                 u = (px - meta.px0) / span_x
                 grid[j, i] = (e, nn, hgt, u, v)
         p00 = grid[:-1, :-1]
@@ -1712,7 +1856,9 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
         expected = n * n * 6
         assert tris.shape[0] == expected, (tris.shape, expected)
         assert tris.shape[0] <= 65535, "地面网格超过 16 位索引上限，改用 32 位 IBO"
-        self._b_ground.upload(tris, GL.TRIANGLES)
+        tgt.upload(tris, GL.TRIANGLES)
+        corners = (grid[0, 0, :2], grid[0, -1, :2], grid[-1, 0, :2], grid[-1, -1, :2])
+        return max(float(math.hypot(float(c[0]), float(c[1]))) for c in corners)
 
     def _build_local_grid(self) -> None:
         """本地模式：自适应米制网格 + 原点 ENU 轴。"""
@@ -2424,6 +2570,7 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
         assert self._fn is not None and self._prog_color is not None \
             and self._prog_tex is not None
         self._b_ground = _TexBatch(self._fn, self._prog_tex, GL.TRIANGLES, stride=5)
+        self._b_ground_far = _TexBatch(self._fn, self._prog_tex, GL.TRIANGLES, stride=5)
         self._b_grid = _Batch(self._fn, self._prog_color, GL.LINES)
         self._b_proj = _Batch(self._fn, self._prog_color, GL.LINES)
         self._b_drops = _Batch(self._fn, self._prog_color, GL.LINES)
@@ -2436,7 +2583,7 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
         self._b_home = _Batch(self._fn, self._prog_color, GL.LINES)
         self._b_ruler = _Batch(self._fn, self._prog_color, GL.LINES)
         self._b_sky = _Batch(self._fn, self._prog_color, GL.TRIANGLES)
-        self._batches.extend([self._b_ground, self._b_grid, self._b_proj,
+        self._batches.extend([self._b_ground, self._b_ground_far, self._b_grid, self._b_proj,
                               self._b_drops, self._b_events, self._b_axes,
                               self._b_radar, self._b_radar_ties, self._b_penetration,
                               self._b_waypoints, self._b_home, self._b_ruler,
@@ -2484,23 +2631,35 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
         self._b_model_lines[model_id] = bl
         return bt, bl
 
+    def _make_gl_texture(self, image: QtGui.QImage,
+                         prev: Optional[QtOpenGL.QOpenGLTexture]
+                         ) -> Optional[QtOpenGL.QOpenGLTexture]:
+        try:
+            img = image.convertToFormat(QtGui.QImage.Format.Format_RGBA8888)
+            if prev is not None:
+                prev.destroy()
+            tex = QtOpenGL.QOpenGLTexture(img)
+            tex.setMinificationFilter(
+                QtOpenGL.QOpenGLTexture.Filter.LinearMipMapLinear)
+            tex.setMagnificationFilter(QtOpenGL.QOpenGLTexture.Filter.Linear)
+            tex.setWrapMode(QtOpenGL.QOpenGLTexture.WrapMode.ClampToEdge)
+            tex.generateMipMaps()
+            return tex
+        except Exception as exc:                       # pragma: no cover
+            log.debug("3D 地面纹理上传失败: %s", exc)
+            return None
+
     def _upload_ground_texture(self) -> None:
         if not self._gl_ok or self._ground_image is None:
             return
-        try:
-            img = self._ground_image.convertToFormat(QtGui.QImage.Format.Format_RGBA8888)
-            if self._tex is not None:
-                self._tex.destroy()
-            self._tex = QtOpenGL.QOpenGLTexture(img)
-            self._tex.setMinificationFilter(
-                QtOpenGL.QOpenGLTexture.Filter.LinearMipMapLinear)
-            self._tex.setMagnificationFilter(QtOpenGL.QOpenGLTexture.Filter.Linear)
-            self._tex.setWrapMode(QtOpenGL.QOpenGLTexture.WrapMode.ClampToEdge)
-            self._tex.generateMipMaps()
-            self._tex_dirty = False
-        except Exception as exc:                       # pragma: no cover
-            log.debug("3D 地面纹理上传失败: %s", exc)
-            self._tex = None
+        self._tex = self._make_gl_texture(self._ground_image, self._tex)
+        self._tex_dirty = False
+
+    def _upload_far_ground_texture(self) -> None:
+        if not self._gl_ok or self._ground_far_image is None:
+            return
+        self._tex_far = self._make_gl_texture(self._ground_far_image, self._tex_far)
+        self._tex_far_dirty = False
 
     def _rebuild_static(self) -> None:
         """重建与数据/选项相关、但不需要每帧重算的批次。"""
@@ -2559,8 +2718,9 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
             fn.glClearColor(0.075, 0.094, 0.11, 1.0)
             fn.glClear(GL.COLOR_BUFFER_BIT | GL.DEPTH_BUFFER_BIT)
 
+            scene_r = max(self._extent() * 2.0, float(self._ground_radius_m))
             fm = gm.FrameMatrices().update(self._cam, self.width(), self.height(),
-                                           scene_radius=self._extent() * 2.0)
+                                           scene_radius=scene_r)
             # 天空/地平线渐变：关深度、关深度写入，先画背景
             if self._prog_sky is not None and self._b_sky is not None:
                 fn.glDisable(GL.DEPTH_TEST)
@@ -2583,29 +2743,51 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
             fn.glEnable(GL.PROGRAM_POINT_SIZE)
             m4 = self._qmat(fm.PV)
 
-            # 地面（DEM 网格用 polygon offset 防 Z-fighting）
-            if self._mode == MODE_GEODETIC and self._ground_image is not None:
-                if self._tex_dirty or self._tex is None:
+            # 地面（先画远景地形全貌，再叠加近景高清；DEM 网格用 polygon offset 防 Z-fighting）
+            if self._mode == MODE_GEODETIC and (
+                self._ground_far_image is not None or self._ground_image is not None
+            ):
+                if self._ground_far_image is not None and (
+                    self._tex_far_dirty or self._tex_far is None
+                ):
+                    self._upload_far_ground_texture()
+                if self._ground_image is not None and (
+                    self._tex_dirty or self._tex is None
+                ):
                     self._upload_ground_texture()
-                if self._tex is not None and self._b_ground is not None \
-                        and self._b_ground.count:
-                    prog = self._prog_tex
-                    if prog is not None:
-                        prog.bind()
-                        self._set_m4(prog, self._u_tex_mvp, m4)
-                        self._set_i(prog, self._u_tex_tex, 0)
-                        self._set_v4(prog, self._u_tex_tint,
-                                     QtGui.QVector4D(1.0, 1.0, 1.0, 1.0))
+                prog = self._prog_tex
+                if prog is not None:
+                    prog.bind()
+                    self._set_m4(prog, self._u_tex_mvp, m4)
+                    self._set_i(prog, self._u_tex_tex, 0)
+                    self._set_v4(prog, self._u_tex_tint,
+                                 QtGui.QVector4D(1.0, 1.0, 1.0, 1.0))
+                    fn.glEnable(GL.POLYGON_OFFSET_FILL)
+                    if self._tex_far is not None and self._b_ground_far is not None \
+                            and self._b_ground_far.count:
                         self._set_v4(prog, self._u_tex_bg,
-                                     QtGui.QVector4D(0.075, 0.094, 0.11, 1.0))
-                        self._set_f(prog, self._u_tex_edge, 0.10)
-                        fn.glEnable(GL.POLYGON_OFFSET_FILL)
+                                     QtGui.QVector4D(0.0, 0.0, 0.0, 0.0))
+                        self._set_f(prog, self._u_tex_edge, 0.14)
+                        fn.glPolygonOffset(2.5, 2.5)
+                        self._tex_far.bind(0)
+                        self._b_ground_far.draw()
+                        self._tex_far.release(0)
+                        # 清空深度缓冲再画近景高清层：远景色彩完整保留，同时彻底杜绝粗网格 DEM 穿出近景
+                        if self._tex is not None and self._b_ground is not None \
+                                and self._b_ground.count:
+                            fn.glClear(GL.DEPTH_BUFFER_BIT)
+                    if self._tex is not None and self._b_ground is not None \
+                            and self._b_ground.count:
+                        self._set_v4(prog, self._u_tex_bg,
+                                     QtGui.QVector4D(0.0, 0.0, 0.0, 0.0))
+                        self._set_f(prog, self._u_tex_edge,
+                                    0.08 if self._tex_far is not None else 0.12)
                         fn.glPolygonOffset(1.0, 1.0)
                         self._tex.bind(0)
                         self._b_ground.draw()
                         self._tex.release(0)
-                        fn.glDisable(GL.POLYGON_OFFSET_FILL)
-                        prog.release()
+                    fn.glDisable(GL.POLYGON_OFFSET_FILL)
+                    prog.release()
             elif self._b_grid is not None:
                 prog = self._prog_color
                 if prog is not None:
@@ -2757,6 +2939,7 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
         return best_t
 
     def mousePressEvent(self, ev: QtGui.QMouseEvent) -> None:    # noqa: N802
+        self._cam_fly.stop()
         self.setFocus(QtCore.Qt.FocusReason.MouseFocusReason)
         self._drag_last = ev.position().toPoint()
         self._drag_moved = 0
@@ -2834,6 +3017,7 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
         ev.accept()
 
     def wheelEvent(self, ev: QtGui.QWheelEvent) -> None:         # noqa: N802
+        self._cam_fly.stop()
         steps = ev.angleDelta().y() / 120.0
         if abs(steps) > 1e-6:
             self._cam.zoom(steps)
@@ -2855,15 +3039,25 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
         elif k in (QtCore.Qt.Key.Key_Minus, QtCore.Qt.Key.Key_Underscore):
             self._cam.zoom(-1.0)
         elif k == QtCore.Qt.Key.Key_F:
-            self.fit_view()
+            self.fit_view(animate=True)
+            ev.accept()
+            return
         elif k == QtCore.Qt.Key.Key_1:
-            self._cam.preset("top")
+            self._preset("top")
+            ev.accept()
+            return
         elif k == QtCore.Qt.Key.Key_2:
-            self._cam.preset("east")
+            self._preset("east")
+            ev.accept()
+            return
         elif k == QtCore.Qt.Key.Key_3:
-            self._cam.preset("north")
+            self._preset("north")
+            ev.accept()
+            return
         elif k == QtCore.Qt.Key.Key_4:
-            self._cam.preset("iso")
+            self._preset("iso")
+            ev.accept()
+            return
         elif k == QtCore.Qt.Key.Key_Home and self._tracks:
             self.set_time(float(self._tracks[0].t[0]))
             self.timeChanged.emit(float(self._time))
@@ -2980,9 +3174,22 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
         return bar
 
     def _preset(self, name: str) -> None:
-        self._cam.preset(name)
-        self._update_hud()
-        self.update()
+        probe = gm.OrbitCamera(
+            target=list(self._cam.target),
+            distance=self._cam.distance,
+            yaw=self._cam.yaw,
+            pitch=self._cam.pitch,
+        )
+        probe.preset(name)
+        self._cam_fly.fly(
+            self._cam,
+            yaw=probe.yaw,
+            pitch=probe.pitch,
+            distance=probe.distance,
+            target=probe.target,
+            on_step=self._on_cam_anim_step,
+            duration_ms=300,
+        )
         self.cameraChanged.emit(name)
 
     def _sync_toolbar(self) -> None:
@@ -3132,6 +3339,9 @@ class TrackMap3DView(QtOpenGLWidgets.QOpenGLWidget):
             if self._tex is not None:
                 self._tex.destroy()
                 self._tex = None
+            if self._tex_far is not None:
+                self._tex_far.destroy()
+                self._tex_far = None
             self.doneCurrent()
         except Exception:                              # noqa: BLE001 析构阶段不允许抛
             pass

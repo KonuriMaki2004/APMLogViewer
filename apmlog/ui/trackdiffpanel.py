@@ -20,8 +20,8 @@ from ._font import panel_qss, ui_font
 
 __all__ = ["TrackDiffPanel"]
 
-_BG = ("background: rgba(18, 22, 26, 205);"
-       "border: 1px solid rgba(255,255,255,64); border-radius: 7px;")
+_BG = ("background: rgba(13, 18, 26, 218);"
+       "border: 1px solid rgba(148, 163, 184, 58); border-radius: 10px;")
 
 _CALIBER = ("口径：同一时刻的水平偏差均值 ÷ 重叠段两条轨迹里程的平均值。\n"
             "对齐：以采样较稀的一条为时间基准、另一条线性插值，"
@@ -62,8 +62,8 @@ class TrackDiffPanel(QtWidgets.QWidget):
         self._body = QtWidgets.QWidget(self)
         self._body.setStyleSheet(panel_qss("background: transparent; border: none;"))
         self._blay = QtWidgets.QVBoxLayout(self._body)
-        self._blay.setContentsMargins(0, 0, 0, 0)
-        self._blay.setSpacing(2)
+        self._blay.setContentsMargins(0, 2, 0, 2)
+        self._blay.setSpacing(4)
         lay.addWidget(self._body)
 
         self._foot = QtWidgets.QLabel(
@@ -92,17 +92,26 @@ class TrackDiffPanel(QtWidgets.QWidget):
         if total is not None:
             left, right, tip = total
             self._blay.addLayout(self._pair_row(left, right, tip, bold=True))
+        min_body_h = len(rows) * 21 + (26 if total is not None else 0) + 6
+        self._body.setMinimumHeight(min_body_h)
         self._set_note(note)
+        self._body.adjustSize()
+        if self.layout() is not None:
+            self.layout().activate()
         self.adjustSize()
 
     def set_hint(self, text: str, note: str = "") -> None:
         self._clear()
+        self._body.setMinimumHeight(0)
         lab = QtWidgets.QLabel(text, self._body)
         lab.setFont(ui_font(8.0))
         lab.setStyleSheet(panel_qss("color:#c8d4dc; background: transparent;"))
         lab.setWordWrap(True)
         self._blay.addWidget(lab)
         self._set_note(note)
+        self._body.adjustSize()
+        if self.layout() is not None:
+            self.layout().activate()
         self.adjustSize()
 
     # ------------------------------------------------------------------ 内部
@@ -112,10 +121,12 @@ class TrackDiffPanel(QtWidgets.QWidget):
         row.setSpacing(8)
         a = QtWidgets.QLabel(left, self._body)
         a.setFont(ui_font(8.5, bold=bold))
-        a.setStyleSheet(panel_qss("background: transparent;"))
+        a.setMinimumHeight(17)
+        a.setStyleSheet(panel_qss("background: transparent; border: none; padding: 0px;"))
         b = QtWidgets.QLabel(right, self._body)
         b.setFont(ui_font(8.5, bold=True))
-        b.setStyleSheet(panel_qss("background: transparent;"
+        b.setMinimumHeight(17)
+        b.setStyleSheet(panel_qss("background: transparent; border: none; padding: 0px;"
                                   + ("" if bold else "color:#ffd166;")))
         b.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
         for w in (a, b):

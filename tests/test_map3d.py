@@ -550,6 +550,37 @@ class TestAdvanced3D(unittest.TestCase):
             w.close()
             pump(40)
 
+    def test_panoramic_two_layer_ground_coverage(self):
+        """短距离航线应同时生成近景高清与远景全景双层地形，不再只剩小方块。"""
+        v = TrackMap3DView(cache_dir=str(Path(tempfile.mkdtemp()) / "pc"))
+        try:
+            t = np.linspace(0.0, 20.0, 40)
+            lat = np.full_like(t, 38.96175) + np.linspace(0.0, 0.0008, 40)
+            lon = np.full_like(t, 117.32044) + np.linspace(0.0, 0.0008, 40)
+            tr = TrackResult(kind="geodetic", t=t, lat=lat, lon=lon,
+                             alt=np.full_like(t, 20.0),
+                             e=np.linspace(0.0, 70.0, 40),
+                             n=np.linspace(0.0, 90.0, 40),
+                             u=np.full_like(t, 20.0),
+                             speed=np.full_like(t, 4.0), src_names=["POS"])
+            v.set_scene([{"key": "POS", "label": "POS", "color": "#ff3b30",
+                          "tr": tr, "primary": True, "visible": True}], "geodetic")
+            v._prepare_ground()
+            self.assertIsNotNone(v._ground_meta)
+            self.assertIsNotNone(v._ground_far_meta)
+            self.assertLess(v._ground_far_meta.z, v._ground_meta.z,
+                            "远景全景层应使用更广视野的缩放级")
+            self.assertLessEqual(v._ground_meta.cols * v._ground_meta.rows, v.MAX_GROUND_TILES)
+            self.assertLessEqual(v._ground_far_meta.cols * v._ground_far_meta.rows,
+                                 v.MAX_FAR_GROUND_TILES)
+            self.assertIsNotNone(v._ground_image)
+            self.assertIsNotNone(v._ground_far_image)
+            # 近景画布未加载像素应为全透明，以便透出远景
+            self.assertEqual(v._ground_image.pixelColor(0, 0).alpha(), 0)
+        finally:
+            v.close()
+            pump(30)
+
 
 class TestNewSettingsKeys(_TempSettings):
     def test_new_keys_and_no_scroll(self):
